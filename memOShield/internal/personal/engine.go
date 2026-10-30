@@ -31,6 +31,13 @@ type Engine struct {
 
 func NewEngine(store *Store, c Config, b Backend) *Engine {
 	e := &Engine{store: store, config: c, backend: b, statuses: make(map[string]SensorStatus)}
+	for _, name := range endpointSensors {
+		if c.Endpoint {
+			e.Status(name, "starting", "İlk yerel tarama bekleniyor")
+		} else {
+			e.Status(name, "disabled", "Uç nokta sensörleri kapalı")
+		}
+	}
 	e.Status("journal", "disabled", "SSH günlük sensörü kapalı")
 	e.Status("suricata", "disabled", "EVE dosyası yapılandırılmadı; ağ taraması görünürlüğü yok")
 	e.Status("firewall", "disabled", "İzleme modu; engelleme uygulanmıyor")

@@ -87,6 +87,9 @@ func Run(parent context.Context) error {
 	}
 	var workers sync.WaitGroup
 	start := func(fn func(context.Context)) { workers.Add(1); go func() { defer workers.Done(); fn(ctx) }() }
+	if c.Endpoint {
+		start(engine.Endpoint)
+	}
 	if c.Journal {
 		start(engine.Journal)
 	}

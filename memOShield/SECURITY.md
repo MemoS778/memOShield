@@ -25,7 +25,8 @@
 
 - SQLite olayları ve JSON dışa aktarımları IP, kullanıcı ve journal kanıtı içerebilir. Veritabanı uygulama tarafından şifrelenmez.
 - Ayrı değiştirilemez audit izi ve çok kullanıcılı yetkilendirme yoktur.
-- Değişiklik izleme/enventer henüz uygulanmadı; ilgili sayfa hazırlık durumunu gösterir.
+- Uç nokta envanteri dosya yolları, sahiplik/izin ve SHA-256 özetleri, yürütülebilir yolları ve uzak uç adresleri içerir; dosya içerikleri, süreç komut satırları ve ortam değişkenleri saklanmaz. İlk referans güvenli durum onayı değildir.
+- Yerel sensörler otomatik müdahale başlatmaz. nftables okuma yetkisi yoksa uyarı verilir; ana servis veya arayüz için yeni root yetkisi eklenmez. Kısmi görünürlükte eski kayıtlar korunur; son gözlem zamanını kontrol edin. [Ayrıntılı sınırlar](docs/endpoint-monitoring.md).
 - Testler geçici veri ve izole ortam kullanır. Test başarısı gerçek host üzerinde IPS etkinliğinin kanıtı değildir.
 
 ## Sorun bildirimi

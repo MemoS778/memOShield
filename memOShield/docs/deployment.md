@@ -35,6 +35,19 @@ systemctl --user restart memoshield-personal.service
 
 Masaüstü dosyaları için `sh desktop/install.sh` komutunu yeniden çalıştırıp pencereyi kapatıp açın.
 
+## SSH kapalıyken yerel izleme
+
+Yeni binary ile uç nokta sensörleri varsayılan olarak başlar. SSH'yi açmak veya Suricata kurmak gerekmez. Masaüstü uygulamasıyla servisi birlikte güncelleyin; Değişiklikler sayfası yeni `/api/inventory` ve `/api/changes` uçlarını kullanır.
+
+```ini
+[Service]
+Environment=MEMOSHIELD_ENDPOINT=1
+Environment=MEMOSHIELD_ENDPOINT_INTERVAL=30s
+Environment=MEMOSHIELD_JOURNAL=0
+```
+
+Journal satırı SSH günlük izlemeyi istemiyorsanız isteğe bağlıdır. İlk tarama referans oluşturur; sonraki değişiklikler olay üretir. nftables kural okuması mevcut kullanıcıya kapalıysa uyarı görünür; uygulamayı root çalıştırmayın. [Kaynaklar ve sınırlar](endpoint-monitoring.md).
+
 ## 3. SSH günlük erişimi
 
 ```sh

@@ -7,6 +7,8 @@ Type=simple
 # Replace with the absolute path to your compiled personal binary.
 ExecStart=%h/memOShield/memOShield/memoshield-personal
 Environment=MEMOSHIELD_MODE=monitor
+Environment=MEMOSHIELD_ENDPOINT=1
+Environment=MEMOSHIELD_ENDPOINT_INTERVAL=30s
 Restart=on-failure
 RestartSec=5
 UMask=0077

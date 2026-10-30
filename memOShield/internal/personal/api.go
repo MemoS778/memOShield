@@ -30,6 +30,8 @@ func NewLocalAPI(e *Engine, token string) http.Handler {
 	mux.HandleFunc("POST /api/login", w.login)
 	mux.HandleFunc("POST /api/logout", w.auth(w.logout))
 	mux.HandleFunc("GET /api/status", w.auth(w.status))
+	mux.HandleFunc("GET /api/inventory", w.auth(w.inventory))
+	mux.HandleFunc("GET /api/changes", w.auth(w.changes))
 	mux.HandleFunc("GET /api/events", w.auth(w.events))
 	mux.HandleFunc("GET /api/bans", w.auth(w.bans))
 	mux.HandleFunc("POST /api/ban", w.auth(w.ban))
@@ -298,4 +300,35 @@ func (w *API) stream(rw http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 		}
 	}
+}
+
+func (w *API) inventory(rw http.ResponseWriter, r *http.Request) {
+	sensor := r.URL.Query().Get("sensor")
+	if sensor != "" && !validSensor(sensor) {
+		fail(rw, 400, fmt.Errorf("unknown sensor"))
+		return
+	}
+	offset := 0
+	if raw := r.URL.Query().Get("offset"); raw != "" {
+		var err error
+		offset, err = strconv.Atoi(raw)
+		if err != nil || offset < 0 || offset > 1000000 {
+			fail(rw, 400, fmt.Errorf("invalid inventory offset"))
+			return
+		}
+	}
+	view, err := w.engine.store.Inventory(sensor, offset)
+	if err != nil {
+		fail(rw, 500, err)
+		return
+	}
+	reply(rw, 200, view)
+}
+func (w *API) changes(rw http.ResponseWriter, r *http.Request) {
+	events, err := w.engine.store.EndpointEvents()
+	if err != nil {
+		fail(rw, 500, err)
+		return
+	}
+	reply(rw, 200, map[string]any{"events": events})
 }

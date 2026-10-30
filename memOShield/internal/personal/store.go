@@ -12,6 +12,7 @@ import (
 )
 
 type Event struct {
+	Change   *Change   `json:"change,omitempty"`
 	ID       int64     `json:"id"`
 	Time     time.Time `json:"time"`
 	Source   string    `json:"source"`
@@ -57,6 +58,7 @@ CREATE INDEX IF NOT EXISTS personal_events_time ON personal_events(time);
 CREATE INDEX IF NOT EXISTS personal_events_detection ON personal_events(source_ip, kind, time);
 CREATE TABLE IF NOT EXISTS personal_bans (ip TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS personal_allowlist (prefix TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS personal_inventory (sensor TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL, observed INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(sensor,scope));
 CREATE TABLE IF NOT EXISTS personal_checkpoints (source TEXT PRIMARY KEY, value TEXT NOT NULL);`)
 	if err != nil {
 		db.Close()

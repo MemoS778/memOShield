@@ -9,11 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 type Config struct {
 	Socket, DataDir, Mode, EVEPath, FirewallSocket string
 	Journal                                        bool
+	Endpoint                                       bool
+	EndpointInterval                               time.Duration
 }
 
 func LoadConfig() (Config, error) {
@@ -30,7 +33,13 @@ func LoadConfig() (Config, error) {
 		DataDir: env("MEMOSHIELD_DATA_DIR", filepath.Join(base, "memoshield")),
 		Mode:    env("MEMOSHIELD_MODE", "monitor"), EVEPath: os.Getenv("MEMOSHIELD_EVE_PATH"),
 		FirewallSocket: env("MEMOSHIELD_FIREWALL_SOCKET", "/run/memoshield/firewall.sock"),
+		Endpoint:       env("MEMOSHIELD_ENDPOINT", "1") == "1",
 		Journal:        env("MEMOSHIELD_JOURNAL", "1") == "1",
+	}
+	var intervalErr error
+	c.EndpointInterval, intervalErr = time.ParseDuration(env("MEMOSHIELD_ENDPOINT_INTERVAL", "30s"))
+	if intervalErr != nil || c.EndpointInterval < 5*time.Second || c.EndpointInterval > time.Hour {
+		return c, fmt.Errorf("MEMOSHIELD_ENDPOINT_INTERVAL must be between 5s and 1h")
 	}
 	if !filepath.IsAbs(c.Socket) {
 		return c, fmt.Errorf("MEMOSHIELD_SOCKET must be an absolute path")

@@ -5,7 +5,8 @@
 ```text
 Root-owned SSH journal ─┐
                        ├─ doğrulama → tekrar önleme → SQLite
-Suricata EVE alerts ────┘                               │
+Suricata EVE alerts ────┤
+Yerel envanter/farklar ─┘                               │
                                                        ↓
                                             özel Unix socket API
                                                ↙             ↘
@@ -24,15 +25,13 @@ Go servisi, GTK uygulaması ve GNOME eklentisi normal kullanıcıyla çalışır
 
 GTK uygulaması ayrıntılı arayüzdür. GNOME eklentisi kısa durum, son üç olay ve uygulama başlatmayı sunar. Pencereyi veya eklentiyi kapatmak servisi durdurmaz. Kullanıcı servisi oturumla çalışır; oturum dışı çalışma ayrıca yapılandırılmalıdır.
 
-## Sıradaki aşama: Bilgisayarımda ne değişti?
+## Uygulandı: Bilgisayarımda ne değişti?
 
-Bu bölüm plandır; aşağıdaki sensörler henüz uygulanmadı.
+Kalıcı envanter; dinleme noktaları, systemd/autostart girdileri, seçili kritik dosyalar, bu kullanıcıya ait programlar/uzak bağlantılar ve erişilebilen nftables kuralları için referans tutar. Farklar ve yeni referans tek SQLite transaction'ında kaydedilir. Yerel bulgular, SSH otomatik engelleme yoluna girmez.
 
-1. **Kalıcı envanter:** İzlenen nesneler için ilk/son gözlem, nesne kimliği, önceki/yeni değer ve veri kaynağı.
-2. **Dinleme noktaları:** Yeni/kapanan soketler ve dinleme adresi değişiklikleri; IPv4/IPv6 ve mümkünse süreç/servis bilgisi.
-3. **Başlangıç girdileri:** Seçilmiş kullanıcı/sistem servisleri ve otomatik başlangıç girdileri.
-4. **SSH ayarları:** Include ve koşullu Match kapsamını hesaba katan seçilmiş güvenlik ayarı değişiklikleri.
-5. **Açıklanabilir olay kartları:** Ne değişti, hangi kanıt var, neden önemli olabilir, ne yapılabilir?
+Arayüzde ayrı değişiklik geçmişi ve sayfalanan envanter bulunur. Salt okunur `GET /api/inventory` ve `GET /api/changes` aynı yerel kimlik doğrulamasını kullanır. [Sensör kaynakları, yapılandırma, API ve sınırlar](endpoint-monitoring.md).
+
+SSH Include/Match kurallarının etkin anlamını çözümleme hâlâ sonraki aşamadır; mevcut dosya sensörü içerik özeti değişimini gösterir.
 
 ### Kabul ilkeleri
 
@@ -51,7 +50,7 @@ Bu bölüm plandır; aşağıdaki sensörler henüz uygulanmadı.
 
 ## Mevcut teknik sınırlar
 
-- SSH dışı günlük adaptörleri, dosya bütünlüğü sensörü ve uygulama bazlı dış bağlantı engelleme yoktur.
+- SSH dışı günlük adaptörleri ve uygulama bazlı dış bağlantı engelleme yoktur. Dosya bütünlüğü seçili okunabilir yollarla, süreçler mevcut kullanıcıyla, ağ soketleri mevcut ağ namespace’iyle sınırlıdır. Periyodik tarama kısa ömürlü davranışları kaçırabilir.
 - Suricata'nın paket yakalaması ve kural yönetimi harici kurulumun sorumluluğudur. EVE dosyasını okumak gerçek sensör canlılığını kanıtlamaz.
 - Journal vacuum sonrası geçersiz cursor otomatik sıfırlanmaz; sensör hata verir.
 - Değiştirilemez audit izi ve çok kullanıcılı yetkilendirme yoktur.

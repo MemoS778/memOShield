@@ -1,13 +1,32 @@
 # memOShield Personal
 
-**Bilgisayarımda güvenlikle ilgili ne değişti?** sorusunu cevaplamayı hedefleyen, Linux için yerel güvenlik kontrol merkezi.
+**SSH kapalıyken de çalışan Linux güvenlik kontrol merkezi.** Bilgisayarındaki portları, başlangıç girdilerini, seçili dosyaları ve kullanıcı programlarını gözlemle; neyin değiştiğini kanıtlarıyla incele.
 
-Go + SQLite arka plan servisi, siyah–kırmızı **GTK4/libadwaita masaüstü uygulaması** ve GNOME üst panelinden hızlı erişim. Proje **v4 masaüstü ön sürümü** aşamasındadır.
+Go + SQLite arka plan servisi, koyu tema ve RGB vurgulu **GTK4/libadwaita masaüstü uygulaması** ve GNOME üst panelinden hızlı erişim. Proje **v4 masaüstü ön sürümü** aşamasındadır.
 
 **Tarayıcı paneli, WebView ve TCP dinleyicisi yoktur.** Arayüzler kullanıcıya özel Unix socket üzerinden servise bağlanır. Yerel anahtar otomatik okunur; elle giriş gerekmez.
 
+[Kurulum](memOShield/docs/deployment.md) · [Sensör kapsamları](memOShield/docs/endpoint-monitoring.md) · [Masaüstü rehberi](memOShield/desktop/README.md) · [Güvenlik modeli](memOShield/SECURITY.md)
+
+## Arayüz
+
+![memOShield RGB masaüstü genel bakış](memOShield/docs/images/overview.png)
+
+<details>
+<summary>Değişiklik geçmişini göster</summary>
+
+![Yerel değişiklikler ve envanter](memOShield/docs/images/changes.png)
+
+</details>
+
+Görüntüler izole test verileriyle alınmıştır; gösterilen sensör durumları örnektir.
+
 ## Mevcut özellikler
 
+- SSH ve internetten bağımsız kalıcı envanter ve önce/sonra değişiklik olayları.
+- IPv4/IPv6 dinleme noktaları, systemd/autostart girdileri ve seçili kritik dosyalar.
+- Mevcut kullanıcının programları ve süreçlerle ilişkilendirilebilen uzak bağlantılar.
+- Mevcut yetkiler izin verdiğinde salt okunur nftables değişiklik gözlemi.
 - Root-owned `sshd` / `sshd-session` journal kayıtlarından belirli başarılı ve başarısız SSH girişleri.
 - İki dakikada en az 10 başarısız SSH parola girişinin ilişkilendirilmesi.
 - İsteğe bağlı harici Suricata EVE `alert` kayıtları.
@@ -22,15 +41,16 @@ Go + SQLite arka plan servisi, siyah–kırmızı **GTK4/libadwaita masaüstü u
 | Aşama | Kapsam | Durum |
 |---|---|---|
 | Yerel masaüstü | GTK pencere, Unix socket, GNOME hızlı erişim | Uygulandı |
-| Envanter | İlk gözlenen durumun kalıcı kaydı ve karşılaştırma altyapısı | Sıradaki aşama |
-| Ağ değişiklikleri | Yeni/kapanan dinleme noktaları ve dinleme adresi değişiklikleri | Planlandı |
-| Başlangıç değişiklikleri | Otomatik başlangıç girdileri ve seçilmiş servis değişiklikleri | Planlandı |
-| Güvenlik ayarları | Seçilmiş SSH ayarlarında önce/sonra karşılaştırması | Planlandı |
+| Envanter | İlk/son gözlem, kalıcı referans ve atomik karşılaştırma | Uygulandı |
+| Ağ değişiklikleri | IPv4/IPv6 dinleme noktaları ve mevcut kullanıcının uzak uçları | Uygulandı |
+| Başlangıç değişiklikleri | Systemd/autostart dosyaları ve sembolik bağlantılar | Uygulandı |
+| Dosya bütünlüğü | Seçili kritik dosyalarda hash, izin ve sahiplik değişiklikleri | Uygulandı |
+| Süreç görünürlüğü | Kullanıcı programları ve açıklanabilir yerel sinyaller | Uygulandı |
+| Firewall görünürlüğü | Mevcut yetkilerle nftables kural özeti karşılaştırması | Uygulandı; yetkiye bağlı |
+| Etkin SSH ayarları | Include/Match kurallarının anlamsal çözümlemesi | Planlandı |
 | Uyumluluk | Hyprland doğrulaması, ardından diğer dağıtımlar | Planlandı |
 
-Yeni olaylar **ne değişti, nereden biliyoruz, neden önemli olabilir, ne yapılabilir** biçiminde açıklanacak. İlk envanter güvenli sistem onayı sayılmayacak; okunamayan kaynaklar silinmiş olarak yorumlanmayacak.
-
-**Envanter ve değişiklik sensörleri henüz uygulanmadı.** Değişiklikler sayfası hazırlık durumunu gösterir. Mevcut SSH ve Suricata olay toplama işlevleri kullanılabilir.
+Yerel olaylar eski/yeni gözlemler ve gerekçeleriyle açıklanır. İlk envanter güvenli sistem onayı sayılmaz; okunamayan kaynaklar silinmiş olarak yorumlanmaz. **Değişiklikler** sayfasında gerçek olay geçmişi ve sayfalanabilen envanter bulunur. Sensörlerin kapsamı ve yetki sınırları: [Uç nokta izleme](memOShield/docs/endpoint-monitoring.md).
 
 ## Başlangıç
 
@@ -60,7 +80,7 @@ Başka bir terminalde `~/.local/bin/memoshield-desktop` veya uygulamalar menüs�
 | `manual` | Kullanıcı kararıyla 1–60 dakikalık engeller; helper gerekir. |
 | `auto` | Manuel işlemlere ek olarak taze yerel SSH parola hataları eşik aştığında 10 dakikalık engel. |
 
-Suricata uyarıları otomatik engel üretmez. Tarihsel SSH kayıtları otomatik engel oluşturmaz. `applied` son başarılı firewall transaction'ını gösterir; sürekli bağımsız trafik doğrulaması değildir. Başarısız işlemler `unconfirmed` görünür.
+Yerel uç nokta bulguları ve Suricata uyarıları otomatik engel üretmez. Tarihsel SSH kayıtları otomatik engel oluşturmaz. `applied` son başarılı firewall transaction'ını gösterir; sürekli bağımsız trafik doğrulaması değildir. Başarısız işlemler `unconfirmed` görünür.
 
 ## Yapılandırma
 
@@ -69,6 +89,8 @@ Suricata uyarıları otomatik engel üretmez. Tarihsel SSH kayıtları otomatik 
 | `MEMOSHIELD_SOCKET` | `$XDG_RUNTIME_DIR/memoshield/control.sock`; fallback için masaüstü rehberi |
 | `MEMOSHIELD_DATA_DIR` | `$XDG_STATE_HOME/memoshield` veya `~/.local/state/memoshield` |
 | `MEMOSHIELD_MODE` | `monitor` |
+| `MEMOSHIELD_ENDPOINT` | `1`; yerel sensörleri kapatmak için `0` |
+| `MEMOSHIELD_ENDPOINT_INTERVAL` | `30s`; 5 saniye–1 saat |
 | `MEMOSHIELD_JOURNAL` | `1`; kapatmak için `0` |
 | `MEMOSHIELD_EVE_PATH` | Boş; ör. `/var/log/suricata/eve.json` |
 | `MEMOSHIELD_FIREWALL_SOCKET` | `/run/memoshield/firewall.sock` |

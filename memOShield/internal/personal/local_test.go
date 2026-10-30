@@ -19,6 +19,13 @@ func TestNativeUnixSocketClient(t *testing.T) {
 	if _, err := store.AddEvent(&ev); err != nil {
 		t.Fatal(err)
 	}
+	// Give the real GTK client a baseline and a structured endpoint change.
+	if _, err := store.ApplyInventory(context.Background(), "files", "test", []Observation{observation("/etc/example", "before")}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyInventory(context.Background(), "files", "test", []Observation{observation("/etc/example", "after")}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "control.sock")
 	listener, err := net.Listen("unix", socket)
