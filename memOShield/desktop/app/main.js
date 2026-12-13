@@ -1,4 +1,7 @@
 #!/usr/bin/gjs -m
+// memOShield desktop window: a plain libadwaita app over the private Unix socket.
+// Layout follows the GNOME HIG (view switcher, boxed lists, banners, toasts) and
+// the system light/dark preference; custom CSS is limited to status tags.
 import Adw from 'gi://Adw?version=1';
 import Gtk from 'gi://Gtk?version=4.0';
 import Gio from 'gi://Gio';
@@ -10,268 +13,339 @@ import {Client} from '../gnome/client.js';
 
 const smoke = GLib.getenv('MEMOSHIELD_UI_SMOKE') === '1';
 const app = new Adw.Application({application_id: smoke ? 'io.github.MemoS778.memOShield.SmokeTest' : 'io.github.MemoS778.memOShield'});
-const names = {overview: 'Genel bakış', changes: 'Değişiklikler', events: 'Olay geçmişi', protection: 'Koruma', settings: 'Ayarlar'};
-const icons = {overview: 'view-grid-symbolic', changes: 'document-edit-symbolic', events: 'document-open-recent-symbolic', protection: 'security-high-symbolic', settings: 'emblem-system-symbolic'};
-const subtitles = {overview: 'Bilgisayarının güvenlik gündemi, tek bakışta.', changes: 'Portlar, programlar ve sistem dosyalarında neler değişti?', events: 'Gözlemleri incele, kanıtları keşfet.', protection: 'Adresleri ve süreli engelleri yönet.', settings: 'Yerel bağlantı ve sensör görünürlüğü.'};
-const sensorNames = {listeners: 'Dinleyen portlar', startup: 'Başlangıç girdileri', files: 'Kritik dosyalar', processes: 'Çalışan programlar', connections: 'Uzak bağlantılar', firewall_rules: 'Firewall kuralları', journal: 'SSH günlüğü', suricata: 'Suricata ağı', firewall: 'Güvenlik duvarı', database: 'Olay deposu'};
-let inventorySensor = '', inventoryOffset = 0;
-const states = {starting: 'İlk tarama bekleniyor', disabled: 'Kapalı', watching: 'İzleniyor', receiving: 'Veri alınıyor', error: 'Hata', warning: 'Uyarı', ready: 'Hazır', applied: 'Uygulandı', pending: 'Bekliyor', unconfirmed: 'Doğrulanmadı', removed: 'Kaldırıldı', expired: 'Süresi doldu'};
-const modes = {monitor: 'İzleme modu', manual: 'Elle koruma', auto: 'Otomatik koruma'};
-const severity = {high: 'Yüksek önem', medium: 'Orta önem', low: 'Düşük önem', info: 'Bilgi'};
-const kinds = {endpoint_added: 'İlk kez gözlendi', endpoint_changed: 'Değişiklik gözlendi', endpoint_removed: 'Artık gözlenmiyor', ssh_failed: 'Başarısız SSH girişi', ssh_success: 'Başarılı SSH girişi', ssh_bruteforce: 'Tekrarlanan SSH parola hataları', network_alert: 'Ağ uyarısı'};
-let win, client, timer, stack, status, notice, connection, modeBadge, refreshButton;
+
+const pages = [
+    {key: 'overview', title: 'Genel bakış', icon: 'view-grid-symbolic'},
+    {key: 'changes', title: 'Değişiklikler', icon: 'document-edit-symbolic'},
+    {key: 'events', title: 'Olaylar', icon: 'view-list-symbolic'},
+    {key: 'protection', title: 'Koruma', icon: 'security-high-symbolic'},
+];
+const sensorOrder = ['listeners', 'connections', 'processes', 'startup', 'files', 'firewall_rules', 'journal', 'suricata', 'firewall', 'database'];
+const sensorNames = {listeners: 'Açık portlar', startup: 'Başlangıç girdileri', files: 'Kritik dosyalar', processes: 'Programlar', connections: 'Ağ kullanan programlar', firewall_rules: 'Firewall kuralları', journal: 'SSH günlüğü', suricata: 'Suricata', firewall: 'IP engelleme', database: 'Olay deposu'};
+const states = {starting: 'Başlıyor', disabled: 'Kapalı', watching: 'Çalışıyor', receiving: 'Veri alıyor', error: 'Hata', warning: 'Uyarı', limited: 'Yetki sınırlı', ready: 'Hazır', applied: 'Uygulandı', pending: 'Bekliyor', unconfirmed: 'Doğrulanmadı', removed: 'Kaldırıldı', expired: 'Süresi doldu'};
+const modes = {monitor: 'İzleme', manual: 'Elle engelleme', auto: 'Otomatik engelleme'};
+const severity = {high: 'Yüksek', medium: 'Orta', low: 'Düşük', info: 'Bilgi'};
+const kinds = {endpoint_added: 'Yeni', endpoint_changed: 'Değişti', endpoint_removed: 'Kaldırıldı', ssh_failed: 'Başarısız SSH girişi', ssh_success: 'Başarılı SSH girişi', ssh_bruteforce: 'Tekrarlanan SSH parola hataları', network_alert: 'Ağ uyarısı'};
+
+let win, client, timer, viewStack, banner, toasts, refreshButton;
 let snapshot = null, busy = false, queued = false, smokeFailed = false;
-const views = new Map(), navButtons = new Map();
-const responsiveGrids = [];
-const box = (spacing = 12) => new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing});
-function label(text, style = '', wrap = true) {
-    const w = new Gtk.Label({label: String(text), xalign: 0, wrap, wrap_mode: Pango.WrapMode.WORD_CHAR, selectable: true});
-    if (style) w.add_css_class(style);
+let inventorySensor = '', inventoryOffset = 0;
+const views = new Map();
+
+// ---------- small widget helpers ----------
+function label(text, ...classes) {
+    const w = new Gtk.Label({label: String(text ?? ''), xalign: 0, wrap: true, wrap_mode: Pango.WrapMode.WORD_CHAR});
+    for (const c of classes) w.add_css_class(c);
     return w;
 }
-function icon(name, size = 20) { return new Gtk.Image({icon_name: name, pixel_size: size}); }
-function button(text, action, style = '') {
-    const w = new Gtk.Button({label: text});
-    if (style) w.add_css_class(style);
-    w.connect('clicked', action); return w;
+function vbox(spacing = 12) { return new Gtk.Box({orientation: Gtk.Orientation.VERTICAL, spacing}); }
+function toneOf(state) {
+    if (['error', 'high'].includes(state)) return 'error';
+    if (['warning', 'unconfirmed', 'pending', 'medium'].includes(state)) return 'warning';
+    if (['ready', 'receiving', 'applied', 'watching'].includes(state)) return 'success';
+    return 'neutral';
 }
-function badge(text, tone = 'neutral') {
-    const w = label(text, 'badge'); w.add_css_class(tone); w.halign = Gtk.Align.START; return w;
+function tag(text, tone = 'neutral') {
+    const w = new Gtk.Label({label: text, valign: Gtk.Align.CENTER});
+    w.add_css_class('tag'); w.add_css_class(tone); return w;
 }
-function tone(state) {
-    return ['error', 'high'].includes(state) ? 'danger' : ['warning', 'unconfirmed', 'pending', 'medium'].includes(state) ? 'warning' : ['ready', 'receiving', 'applied'].includes(state) ? 'success' : 'neutral';
+function iconButton(iconName, tooltip, action) {
+    const b = new Gtk.Button({icon_name: iconName, tooltip_text: tooltip, valign: Gtk.Align.CENTER});
+    b.add_css_class('flat'); b.connect('clicked', action); return b;
 }
-function card(parent, title, detail = '', style = '') {
-    const w = box(10); w.add_css_class('shield-card'); if (style) w.add_css_class(style);
-    w.append(label(title, 'heading')); if (detail) w.append(label(detail, 'muted'));
-    parent.append(w); return w;
+function group(parent, title, description = '') {
+    const g = new Adw.PreferencesGroup({title, description});
+    parent.append(g); return g;
 }
-function section(parent, title, detail = '') {
-    const w = box(5); w.add_css_class('section-title'); w.append(label(title, 'heading'));
-    if (detail) w.append(label(detail, 'muted')); parent.append(w);
+function boxedList(placeholder) {
+    const list = new Gtk.ListBox({selection_mode: Gtk.SelectionMode.NONE});
+    list.add_css_class('boxed-list');
+    const empty = label(placeholder, 'dim-label');
+    empty.xalign = 0.5; empty.margin_top = empty.margin_bottom = 18; empty.margin_start = empty.margin_end = 12;
+    list.set_placeholder(empty);
+    list.placeholderLabel = empty;
+    return list;
 }
-function empty(parent, title, detail, glyph = 'view-reveal-symbolic') {
-    const w = card(parent, title, detail, 'empty-state'); const i = icon(glyph, 36); i.halign = Gtk.Align.START; w.prepend(i); return w;
-}
-function grid(parent) {
-    const w = new Gtk.FlowBox({selection_mode: Gtk.SelectionMode.NONE, homogeneous: true, column_spacing: 12, row_spacing: 12, min_children_per_line: 1, max_children_per_line: 3});
-    parent.append(w); responsiveGrids.push(w); return w;
-}
-// Keep unchanged rows alive: expanded evidence, selection and keyboard focus survive polling.
-function keyedList(parent, build, signatureFor = JSON.stringify) {
-    const host = box(10); parent.append(host); let rows = new Map();
+const when = iso => new Date(iso).toLocaleString('tr-TR', {dateStyle: 'short', timeStyle: 'short'});
+function toast(text) { if (toasts) toasts.add_toast(new Adw.Toast({title: text, timeout: 4})); }
+
+// Keep unchanged rows alive so expanded details, focus and scroll position
+// survive the 15 s polling refresh.
+function keyedList(list, build, signatureFor = JSON.stringify) {
+    let rows = new Map();
     return items => {
-        const next = new Map(); let previous = null;
-        for (const item of items) {
+        const next = new Map();
+        items.forEach((item, index) => {
             const key = String(item.key), signature = signatureFor(item);
             let row = rows.get(key);
             if (!row || row.signature !== signature) {
-                const expanded = row?.widget instanceof Gtk.Expander && row.widget.expanded;
-                if (row) host.remove(row.widget);
+                const expanded = !!row?.widget.expanded;
+                if (row) list.remove(row.widget);
                 row = {signature, widget: build(item)};
-                if (expanded && row.widget instanceof Gtk.Expander) row.widget.expanded = true;
-                host.insert_child_after(row.widget, previous);
+                if (expanded && 'expanded' in row.widget) row.widget.expanded = true;
+                list.insert(row.widget, index);
             } else {
                 row.widget.refreshObservation?.(item);
-                if (row.widget.get_prev_sibling() !== previous) host.reorder_child_after(row.widget, previous);
+                if (row.widget.get_index() !== index) { list.remove(row.widget); list.insert(row.widget, index); }
             }
-            next.set(key, row); previous = row.widget;
-        }
-        for (const [key, row] of rows) if (!next.has(key)) host.remove(row.widget);
+            next.set(key, row);
+        });
+        for (const [key, row] of rows) if (!next.has(key)) list.remove(row.widget);
         rows = next;
         return rows;
     };
 }
-async function mutate(route, body) {
-    try { await client.api(route, body); await refresh(); }
-    catch (error) { if (win) { notice.label = `İşlem tamamlanamadı: ${error.message}`; notice.visible = true; } }
+function detailRow(child) {
+    const row = new Gtk.ListBoxRow({activatable: false, selectable: false});
+    child.margin_top = child.margin_bottom = 12; child.margin_start = child.margin_end = 14;
+    row.set_child(child); return row;
+}
+function valuesText(values) { return Object.entries(values || {}).map(([k, v]) => `${k}: ${v}`).join('\n'); }
+
+async function mutate(route, body, done) {
+    try { await client.api(route, body); if (done) toast(done); await refresh(); }
+    catch (error) { toast(`İşlem başarısız: ${error.message}`); }
+}
+
+// ---------- rows ----------
+function eventTitle(event) {
+    const object = event.change?.after || event.change?.before;
+    return object ? object.label : (kinds[event.kind] || event.kind);
 }
 function eventRow({event, mode}) {
-    const expander = new Gtk.Expander({hexpand: true}); expander.add_css_class('event-row');
-    const summary = box(7);
-    summary.append(badge(severity[event.severity] || event.severity || 'Bilgi', tone(event.severity)));
-    summary.append(label(kinds[event.kind] || `Olay · ${event.kind}`, 'heading'));
-    summary.append(label(`${new Date(event.time).toLocaleString('tr-TR')} · ${sensorNames[event.source] || event.source} · ${event.source_ip || 'Yerel olay'}`, 'metadata'));
-    expander.set_label_widget(summary);
-    const detail = box(12); detail.add_css_class('event-detail');
-    detail.append(label(event.evidence || 'Ek kanıt bulunmuyor.'));
+    const object = event.change?.after || event.change?.before;
+    const parts = [object ? kinds[event.kind] : null, sensorNames[event.source] || event.source, event.source_ip || null, when(event.time)].filter(Boolean);
+    const row = new Adw.ExpanderRow({title: eventTitle(event), subtitle: parts.join(' · '), use_markup: false});
+    if (event.severity === 'high' || event.severity === 'medium') row.add_suffix(tag(severity[event.severity], toneOf(event.severity)));
+    const detail = vbox(10);
+    detail.append(label(event.evidence || 'Ek bilgi yok.'));
     if (event.change) {
-        detail.append(label(`Kapsam: ${event.change.scope}`, 'metadata'));
-        for (const [title, object] of [['Önceki gözlem', event.change.before], ['Yeni gözlem', event.change.after]]) {
-            if (!object) continue;
+        for (const [title, obs] of [['Önce', event.change.before], ['Sonra', event.change.after]]) {
+            if (!obs) continue;
             detail.append(label(title, 'heading'));
-            detail.append(label(object.label, 'monospace'));
-            detail.append(label(Object.entries(object.values).map(([key, value]) => `${key}: ${value}`).join('\n'), 'monospace'));
-            detail.append(label(`İlk gözlem: ${new Date(object.first_seen).toLocaleString('tr-TR')} · Son gözlem: ${new Date(object.last_seen).toLocaleString('tr-TR')}`, 'metadata'));
+            detail.append(label(valuesText(obs.values), 'monospace', 'dim-label'));
         }
     }
     if (event.source_ip && !event.change) {
-        detail.append(button('Güvenilir listeye ekle', () => mutate('allowlist', {prefix: event.source_ip, add: true})));
-        const block = button('10 dakika engelle', () => mutate('ban', {ip: event.source_ip, reason: 'Masaüstü uygulamasından kullanıcı kararı', minutes: 10}), 'destructive-action');
-        block.sensitive = mode !== 'monitor'; detail.append(block);
-        if (mode === 'monitor') detail.append(label('İzleme modunda IP engelleme kapalıdır.', 'muted'));
+        const actions = new Gtk.Box({spacing: 8});
+        const allow = new Gtk.Button({label: 'Güvenilir listeye ekle'});
+        allow.connect('clicked', () => mutate('allowlist', {prefix: event.source_ip, add: true}, `${event.source_ip} güvenilir listeye eklendi`));
+        const block = new Gtk.Button({label: '10 dakika engelle', sensitive: mode !== 'monitor', tooltip_text: mode === 'monitor' ? 'İzleme modunda engelleme kapalı' : ''});
+        block.add_css_class('destructive-action');
+        block.connect('clicked', () => mutate('ban', {ip: event.source_ip, reason: 'Masaüstü uygulamasından kullanıcı kararı', minutes: 10}, `${event.source_ip} engellendi`));
+        actions.append(allow); actions.append(block); detail.append(actions);
     }
-    expander.set_child(detail); return expander;
+    row.add_row(detailRow(detail));
+    return row;
 }
-function sensorList(parent) {
-    return keyedList(parent, ({name, sensor}) => {
-        const w = box(8); w.add_css_class('sensor-card');
-        w.append(badge(states[sensor.state] || sensor.state, tone(sensor.state)));
-        w.append(label(sensorNames[name] || name, 'heading'));
-        w.append(label(sensor.detail, 'muted')); return w;
-    });
+function sensorRow({name, sensor}) {
+    const row = new Adw.ActionRow({title: sensorNames[name] || name, subtitle: sensor.detail, use_markup: false});
+    row.add_suffix(tag(states[sensor.state] || sensor.state, toneOf(sensor.state)));
+    return row;
 }
-function sensorItems(data) { return Object.entries(data.status.sensors).map(([name, sensor]) => ({key: name, name, sensor: {state: sensor.state, detail: sensor.detail}})); }
-function eventItems(events, mode) { return events.map(event => ({key: event.id, event, mode})); }
+function sensorItems(data) {
+    const all = data.status.sensors;
+    return sensorOrder.filter(n => all[n]).concat(Object.keys(all).filter(n => !sensorOrder.includes(n)))
+        .map(name => ({key: name, name, sensor: {state: all[name].state, detail: all[name].detail}}));
+}
+const eventItems = (events, mode) => events.map(event => ({key: event.id, event, mode}));
+
 function exportEvents(events) {
-    const dialog = new Gtk.FileDialog({title: 'Olayları JSON olarak kaydet', initial_name: 'memoshield-events.json'});
+    const dialog = new Gtk.FileDialog({title: 'Olayları dışa aktar', initial_name: 'memoshield-events.json'});
     dialog.save(win, null, (source, result) => {
         try {
             const file = source.save_finish(result);
             file.replace_contents(new TextEncoder().encode(JSON.stringify(events, null, 2)), null, false, Gio.FileCreateFlags.PRIVATE, null);
-            if (win) status.label = `${events.length} olay kaydedildi. Dosya IP ve günlük kanıtları içerir.`;
+            toast(`${events.length} olay kaydedildi`);
         } catch (error) {
             const dismissed = error instanceof GLib.Error && error.matches(Gtk.DialogError, Gtk.DialogError.DISMISSED);
-            if (win && !dismissed) status.label = error.message;
+            if (!dismissed) toast(error.message);
         }
     });
 }
 
-function createPage(key) {
-    const content = box(18); content.add_css_class('content');
-    content.append(label('MEMOSHIELD / YEREL GÜVENLİK', 'eyebrow'));
-    content.append(label(names[key], 'page-title'));
-    content.append(label(subtitles[key], 'subtitle'));
-    let update = () => {};
-    const controls = {};
-    if (key === 'overview') {
-        const hero = card(content, 'Görünürlük, kontrol, iç rahatlığı.', 'Yerel sensörlerin gözlemleri burada. Bağlantı kurulması, bilgisayarın güvenli olduğunu kanıtlamaz.', 'hero');
-        const stripe = new Gtk.Box(); stripe.add_css_class('rgb-line'); hero.prepend(stripe);
-        const mode = badge('Bağlantı bekleniyor'); hero.prepend(mode);
-        const metrics = grid(content);
-        const values = ['Görünür olay', 'Yüksek önem', 'Uygulanmış aktif engel'].map((title, index) => {
-            const c = card(metrics, title, index === 2 ? 'Son başarılı firewall işlemine göre' : 'En yeni 200 kayıt içinde', 'metric');
-            const value = label('—', 'metric-value'); value.add_css_class(['cyan', 'pink', 'violet'][index]); c.prepend(value); return value;
-        });
-        section(content, 'Sensör görünürlüğü', 'Her kaynağın durumu ayrı değerlendirilir.'); const sensors = sensorList(content);
-        section(content, 'Son olaylar', 'Kanıtları görmek için bir olayı aç.');
-        const blank = empty(content, 'Henüz olay yok', 'Yapılandırılmış sensörlerden gelen olaylar burada görünecek.');
-        const events = keyedList(content, eventRow);
-        update = data => {
-            mode.label = modes[data.status.mode] || data.status.mode;
-            values[0].label = String(data.events.length);
-            values[1].label = String(data.events.filter(e => e.severity === 'high').length);
-            values[2].label = String(data.bans.filter(b => b.state === 'applied' && b.desired && new Date(b.expires) > new Date()).length);
-            sensors(sensorItems(data)); blank.visible = !data.events.length; events(eventItems(data.events.slice(0, 5), data.status.mode));
+// ---------- pages ----------
+function pageShell() {
+    const content = vbox(24);
+    content.margin_top = content.margin_bottom = 24; content.margin_start = content.margin_end = 12;
+    const clamp = new Adw.Clamp({maximum_size: 860, tightening_threshold: 600, child: content});
+    const scroll = new Gtk.ScrolledWindow({hexpand: true, vexpand: true, hscrollbar_policy: Gtk.PolicyType.NEVER, child: clamp});
+    return {content, scroll};
+}
+
+function overviewPage(content) {
+    const head = new Gtk.Box({spacing: 18, margin_bottom: 6});
+    const shield = new Gtk.Image({icon_name: 'security-high-symbolic', pixel_size: 56, valign: Gtk.Align.CENTER});
+    const text = vbox(4); text.valign = Gtk.Align.CENTER;
+    const title = label('Bağlanılıyor…', 'title-1'), subtitle = label('', 'dim-label');
+    text.append(title); text.append(subtitle); head.append(shield); head.append(text); content.append(head);
+
+    const recent = group(content, 'Son olaylar');
+    const all = new Gtk.Button({label: 'Tümü', valign: Gtk.Align.CENTER}); all.add_css_class('flat');
+    all.connect('clicked', () => { viewStack.visible_child_name = 'events'; });
+    recent.set_header_suffix(all);
+    const recentList = boxedList('Henüz olay yok'); recent.add(recentList);
+    const events = keyedList(recentList, eventRow);
+
+    const sensorGroup = group(content, 'Sensörler');
+    const sensorListBox = boxedList('Sensör bilgisi bekleniyor'); sensorGroup.add(sensorListBox);
+    const sensors = keyedList(sensorListBox, sensorRow);
+
+    const service = group(content, 'Servis');
+    const serviceList = boxedList(''); service.add(serviceList);
+    const modeRow = new Adw.ActionRow({title: 'Çalışma modu', subtitle: 'Servis yapılandırmasından değiştirilir (MEMOSHIELD_MODE)'});
+    const modeTag = tag('—'); modeRow.add_suffix(modeTag); serviceList.append(modeRow);
+    const socketRow = new Adw.ActionRow({title: 'Yerel bağlantı', subtitle: client.socketPath, use_markup: false, subtitle_selectable: true});
+    socketRow.add_suffix(iconButton('edit-copy-symbolic', 'Yolu kopyala', () => { Gdk.Display.get_default().get_clipboard().set(client.socketPath); toast('Kopyalandı'); }));
+    serviceList.append(socketRow);
+    const updatedRow = new Adw.ActionRow({title: 'Son güncelleme', subtitle: '—'}); serviceList.append(updatedRow);
+
+    return data => {
+        const sensorStates = Object.values(data.status.sensors);
+        const failing = sensorStates.filter(s => s.state === 'error' || s.state === 'warning').length;
+        const dayAgo = Date.now() - 86400000;
+        const today = data.events.filter(e => new Date(e.time).getTime() > dayAgo);
+        const high = today.filter(e => e.severity === 'high').length;
+        const activeBans = data.bans.filter(b => b.state === 'applied' && b.desired && new Date(b.expires) > new Date()).length;
+        for (const c of ['success', 'warning', 'error']) shield.remove_css_class(c);
+        if (high) { title.label = `${high} yüksek önemli olay`; shield.icon_name = 'dialog-warning-symbolic'; shield.add_css_class('error'); }
+        else if (failing) { title.label = `${failing} sensör dikkat istiyor`; shield.icon_name = 'dialog-warning-symbolic'; shield.add_css_class('warning'); }
+        else { title.label = 'İzleme sürüyor'; shield.icon_name = 'security-high-symbolic'; shield.add_css_class('success'); }
+        const bits = [`Son 24 saatte ${today.length} olay`];
+        if (activeBans) bits.push(`${activeBans} aktif engel`);
+        bits.push(`${modes[data.status.mode] || data.status.mode} modu`);
+        subtitle.label = bits.join(' · ');
+        modeTag.label = modes[data.status.mode] || data.status.mode;
+        updatedRow.subtitle = new Date().toLocaleTimeString('tr-TR');
+        events(eventItems(data.events.slice(0, 5), data.status.mode));
+        sensors(sensorItems(data));
+    };
+}
+
+function eventsPage(content, controls) {
+    const toolbar = new Gtk.Box({spacing: 8});
+    const search = new Gtk.SearchEntry({placeholder_text: 'IP, kullanıcı, kaynak veya metin ara', hexpand: true});
+    const save = new Gtk.Button({label: 'Dışa aktar…', tooltip_text: 'Görünen olayları JSON olarak kaydet'});
+    toolbar.append(search); toolbar.append(save); content.append(toolbar);
+    const g = group(content, 'Olay geçmişi', '');
+    const list = boxedList('Henüz olay yok'); g.add(list);
+    const events = keyedList(list, eventRow);
+    controls.search = search;
+    let matches = [], latest = null, rows = new Map();
+    save.connect('clicked', () => exportEvents(matches));
+    const filter = () => {
+        if (!latest) return;
+        const query = search.text.toLocaleLowerCase('tr-TR'); matches = [];
+        for (const event of latest.events) {
+            const visible = !query || JSON.stringify(event).toLocaleLowerCase('tr-TR').includes(query);
+            rows.get(String(event.id)).widget.visible = visible; if (visible) matches.push(event);
+        }
+        g.description = query ? `${matches.length} sonuç` : `En yeni ${latest.events.length} olay`;
+        list.placeholderLabel.label = latest.events.length ? 'Sonuç bulunamadı' : 'Henüz olay yok';
+    };
+    search.connect('search-changed', filter);
+    return data => { latest = data; rows = events(eventItems(data.events, data.status.mode)); controls.rows = rows; filter(); };
+}
+
+function changesPage(content, controls) {
+    const tabs = new Gtk.Stack({transition_type: Gtk.StackTransitionType.CROSSFADE, transition_duration: 120, vhomogeneous: false});
+    const switcher = new Gtk.StackSwitcher({stack: tabs, halign: Gtk.Align.CENTER});
+    content.append(switcher); content.append(tabs); controls.tabs = tabs;
+    const history = vbox(24), inventory = vbox(24);
+    tabs.add_titled(history, 'history', 'Geçmiş'); tabs.add_titled(inventory, 'inventory', 'Envanter');
+
+    const h = group(history, 'Son değişiklikler', 'İlk tarama referans alınır; sonraki farklar burada görünür.');
+    const historyList = boxedList('Henüz değişiklik yok'); h.add(historyList);
+    const changes = keyedList(historyList, eventRow);
+
+    const sources = ['', 'listeners', 'connections', 'processes', 'startup', 'files', 'firewall_rules'];
+    const select = Gtk.DropDown.new_from_strings(sources.map(s => sensorNames[s] || 'Tümü'));
+    select.valign = Gtk.Align.CENTER; controls.sensor = select;
+    const inv = group(inventory, 'Gözlenen nesneler', '');
+    inv.set_header_suffix(select);
+    const invList = boxedList('Bu kaynakta nesne yok'); inv.add(invList);
+    const paging = new Gtk.Box({spacing: 8, halign: Gtk.Align.CENTER});
+    const previous = new Gtk.Button({label: 'Önceki', sensitive: false}), next = new Gtk.Button({label: 'Sonraki', sensitive: false});
+    previous.connect('clicked', () => { inventoryOffset = Math.max(0, inventoryOffset - 200); refresh(); });
+    next.connect('clicked', () => { inventoryOffset += 200; refresh(); });
+    paging.append(previous); paging.append(next); inventory.append(paging);
+    const objects = keyedList(invList, ({item}) => {
+        const row = new Adw.ExpanderRow({title: item.label, use_markup: false});
+        if (item.severity === 'medium' || item.severity === 'high') row.add_suffix(tag(severity[item.severity], toneOf(item.severity)));
+        const detail = vbox(8);
+        detail.append(label(item.reason, 'dim-label'));
+        detail.append(label(valuesText(item.values), 'monospace'));
+        row.add_row(detailRow(detail));
+        row.refreshObservation = ({item: current}) => {
+            row.subtitle = `${sensorNames[current.sensor] || current.sensor} · ilk ${when(current.first_seen)} · son ${when(current.last_seen)}`;
         };
-    } else if (key === 'events') {
-        const search = new Gtk.SearchEntry({placeholder_text: 'IP, kullanıcı, kaynak veya kanıt ara…', hexpand: true});
-        const toolbar = box(8); toolbar.append(search);
-        let matches = [], latest = null, rows;
-        const save = button('JSON olarak kaydet', () => exportEvents(matches)); save.halign = Gtk.Align.END; toolbar.append(save); content.append(toolbar);
-        const count = label('', 'metadata'); content.append(count);
-        const blank = empty(content, 'Henüz olay yok', 'Gerçek sensör olayları burada listelenecek.', 'document-open-recent-symbolic');
-        const noMatch = empty(content, 'Sonuç bulunamadı', 'Başka bir IP, kaynak veya kelime dene.', 'system-search-symbolic');
-        controls.search = search;
-        const events = keyedList(content, eventRow);
-        const filter = () => {
-            if (!latest) return;
-            const query = search.text.toLocaleLowerCase('tr-TR'); matches = [];
-            for (const event of latest.events) {
-                const visible = JSON.stringify(event).toLocaleLowerCase('tr-TR').includes(query);
-                rows.get(String(event.id)).widget.visible = visible; if (visible) matches.push(event);
-            }
-            count.label = `${matches.length} sonuç · En yeni ${latest.events.length} kayıt içinde`;
-            blank.visible = !latest.events.length; noMatch.visible = !!latest.events.length && !matches.length;
-        };
-        search.connect('search-changed', filter);
-        update = data => { latest = data; rows = events(eventItems(data.events, data.status.mode)); controls.rows = rows; filter(); };
-    } else if (key === 'changes') {
-        const intro = card(content, 'Bilgisayarında ne değişti?', 'İlk tarama başlangıç referansıdır, güvenli durum onayı değildir. Bu sensörler otomatik müdahale başlatmaz. Tarama aralarında başlayan ve biten davranışlar kaçırılabilir.', 'hero');
-        const summary = label('İlk yerel tarama bekleniyor…', 'metadata'); intro.append(summary);
-        const health = label('', 'muted'); intro.append(health);
-        const tabs = new Gtk.Stack({transition_type: Gtk.StackTransitionType.CROSSFADE, transition_duration: 120, vhomogeneous: false});
-        const switcher = new Gtk.StackSwitcher({stack: tabs, halign: Gtk.Align.CENTER}); content.append(switcher); content.append(tabs);
-        const history = box(12), inventory = box(12);
-        controls.tabs = tabs;
-        tabs.add_titled(history, 'history', 'Değişiklik geçmişi'); tabs.add_titled(inventory, 'inventory', 'Envanter');
-        section(history, 'Son 200 yerel değişiklik', 'Yeni görülen nesne, yeni oluşturulmuş veya zararlı nesne demek değildir.');
-        const blank = empty(history, 'Henüz değişiklik olayı yok', 'Başlangıç taraması olay üretmez. Sonraki başarılı gözlemler arasındaki farklar burada gösterilir.');
-        const events = keyedList(history, eventRow);
-        const sources = ['', 'listeners', 'startup', 'files', 'processes', 'connections', 'firewall_rules'];
-        const select = Gtk.DropDown.new_from_strings(sources.map(source => sensorNames[source] || 'Tüm sensörler'));
-        controls.sensor = select;
-        inventory.append(label('Envanter kaynağı', 'heading')); inventory.append(select);
-        const range = label('', 'metadata'); inventory.append(range);
-        const paging = new Gtk.Box({spacing: 10});
-        const previous = button('Önceki 200', () => { inventoryOffset = Math.max(0, inventoryOffset - 200); refresh(); });
-        const next = button('Sonraki 200', () => { inventoryOffset += 200; refresh(); });
-        paging.append(previous); paging.append(next); inventory.append(paging);
-        const scopeSummary = label('', 'metadata'); inventory.append(scopeSummary);
-        const noInventory = empty(inventory, 'Gözlem bulunmuyor', 'Sensör kapalı olabilir, ilk tarama sürüyor olabilir veya bu kapsamda nesne olmayabilir. Sensör durumunu kontrol edin.');
-        const objects = keyedList(inventory, ({item}) => {
-            const row = new Gtk.Expander(); row.add_css_class('event-row');
-            const title = box(6); title.append(badge(sensorNames[item.sensor] || item.sensor)); if (item.severity === 'medium' || item.severity === 'high') title.append(badge(severity[item.severity], tone(item.severity))); title.append(label(item.label, 'heading')); row.set_label_widget(title);
-            const details = box(10); details.add_css_class('event-detail');
-            details.append(label(item.reason, 'muted'));
-            details.append(label(Object.entries(item.values).map(([name, value]) => `${name}: ${value}`).join('\n'), 'monospace'));
-            const observed = label('', 'metadata'); details.append(observed);
-            row.refreshObservation = ({item: current}) => { observed.label = `Kapsam: ${current.scope}\nİlk gözlem: ${new Date(current.first_seen).toLocaleString('tr-TR')}\nSon gözlem: ${new Date(current.last_seen).toLocaleString('tr-TR')}`; };
-            row.refreshObservation({item}); row.set_child(details); return row;
-        }, ({key, item}) => JSON.stringify({key, item: {...item, last_seen: undefined}}));
-        select.connect('notify::selected', () => { inventorySensor = sources[select.selected] || ''; inventoryOffset = 0; range.label = 'Envanter yükleniyor…'; refresh(); });
-        update = data => {
-            const scopes = data.inventory.scopes;
-            summary.label = `${scopes.length} başlangıç referansı · ${scopes.reduce((sum, scope) => sum + scope.count, 0)} son gözlenen nesne`;
-            health.label = sources.slice(1).map(source => `${sensorNames[source]}: ${states[data.status.sensors[source]?.state] || 'Durum bilinmiyor'}`).join(' · ');
-            blank.visible = !data.changes.length; events(eventItems(data.changes, data.status.mode));
-            if (data.inventorySensor !== inventorySensor || data.inventoryOffset !== inventoryOffset) return;
-            const items = data.inventory.items;
-            range.label = `${items.length ? inventoryOffset + 1 : 0}–${inventoryOffset + items.length} gösteriliyor${data.inventory.truncated ? ' · Devamı var' : ''}. Son gözlem zamanı her nesnede ayrıdır; erişim hatalarında eski gözlemler korunur.`;
-            scopeSummary.label = scopes.filter(scope => !inventorySensor || scope.sensor === inventorySensor).map(scope => `${scope.scope}: ${scope.count} nesne · ${new Date(scope.observed).toLocaleString('tr-TR')}`).join('\n');
-            previous.sensitive = inventoryOffset > 0; next.sensitive = data.inventory.truncated;
-            noInventory.visible = !items.length;
-            controls.rows = objects(items.map(item => ({key: `${item.sensor}:${item.scope}:${item.id}`, item})));
-        };
-    } else if (key === 'protection') {
-        const c = card(content, 'Kontrol sende', 'Engeller yalnızca bu bilgisayara gelen kaynak IP trafiğine uygulanır. Uygulandı durumu, son başarılı işlemi gösterir.');
-        const mode = badge(''); c.prepend(mode);
-        const hint = label('İzleme modunda engelleme ve engel kaldırma kapalıdır.', 'muted'); c.append(hint);
-        section(content, 'Süreli engeller');
-        const blank = empty(content, 'Engel kaydı yok', 'Süreli IP engelleri ve işlem durumları burada görünecek.', 'security-high-symbolic');
-        const bans = keyedList(content, ({ban, mode}) => {
-            const w = box(10); w.add_css_class('shield-card'); w.append(badge(states[ban.state] || ban.state, tone(ban.state)));
-            w.append(label(ban.ip, 'heading')); w.append(label(ban.reason));
-            w.append(label(`Bitiş: ${new Date(ban.expires).toLocaleString('tr-TR')}`, 'metadata'));
-            if (ban.error) w.append(label(ban.error, 'error-text'));
-            const remove = button('Kaldır / iptal et', () => mutate('unban', {ip: ban.ip})); remove.sensitive = mode !== 'monitor'; w.append(remove); return w;
-        });
-        const add = card(content, 'Güvenilir adresler', 'Eşleşen engellerin kaldırılması talep edilir. IP veya CIDR ekleyebilirsin.');
-        const entry = new Gtk.Entry({placeholder_text: '192.0.2.44 veya 192.0.2.0/24'}); add.append(entry); controls.entry = entry;
-        add.append(button('Güvenilir listeye ekle', () => mutate('allowlist', {prefix: entry.text.trim(), add: true}), 'suggested-action'));
-        const prefixes = keyedList(content, ({prefix}) => {
-            const w = box(8); w.add_css_class('sensor-card'); w.append(label(prefix, 'heading'));
-            w.append(button('Listeden çıkar', () => mutate('allowlist', {prefix, add: false}))); return w;
-        });
-        update = data => { mode.label = modes[data.status.mode] || data.status.mode; hint.visible = data.status.mode === 'monitor'; blank.visible = !data.bans.length; bans(data.bans.map(ban => ({key: ban.ip, ban, mode: data.status.mode}))); prefixes(data.prefixes.map(prefix => ({key: prefix, prefix}))); };
-    } else {
-        const c = card(content, 'Bu bilgisayara özel bağlantı', 'Unix socket üzerinden yerel iletişim. Tarayıcı veya TCP portu kullanılmaz.');
-        c.prepend(badge('YEREL / UNIX SOCKET'));
-        c.append(label(client.socketPath, 'monospace'));
-        c.append(button('Socket yolunu kopyala', () => Gdk.Display.get_default().get_clipboard().set(client.socketPath)));
-        section(content, 'Sensör tanılamaları'); const sensors = sensorList(content);
-        card(content, 'Arka planda çalışır', 'Pencereyi kapatmak izlemeyi durdurmaz. Sensörler ve çalışma modu servis yapılandırmasından yönetilir. Erişim anahtarı yerel dosyadan otomatik okunur.');
-        update = data => sensors(sensorItems(data));
+        row.refreshObservation({item}); return row;
+    }, ({key, item}) => JSON.stringify({key, item: {...item, last_seen: undefined, label: undefined}}));
+    select.connect('notify::selected', () => { inventorySensor = sources[select.selected] || ''; inventoryOffset = 0; refresh(); });
+
+    return data => {
+        changes(eventItems(data.changes, data.status.mode));
+        if (data.inventorySensor !== inventorySensor || data.inventoryOffset !== inventoryOffset) return;
+        const items = data.inventory.items;
+        const total = data.inventory.scopes.filter(s => !inventorySensor || s.sensor === inventorySensor).reduce((sum, s) => sum + s.count, 0);
+        inv.description = items.length ? `${inventoryOffset + 1}–${inventoryOffset + items.length} / ${total}` : '';
+        previous.sensitive = inventoryOffset > 0; next.sensitive = data.inventory.truncated;
+        paging.visible = previous.sensitive || next.sensitive;
+        controls.rows = objects(items.map(item => ({key: `${item.sensor}:${item.scope}:${item.id}`, item})));
+    };
+}
+
+function protectionPage(content, controls) {
+    const status = group(content, 'Durum');
+    const statusList = boxedList(''); status.add(statusList);
+    const modeRow = new Adw.ActionRow({title: 'Çalışma modu'});
+    const modeTag = tag('—'); modeRow.add_suffix(modeTag); statusList.append(modeRow);
+
+    const bansGroup = group(content, 'Süreli engeller', 'Yalnızca bu bilgisayara gelen trafiğe uygulanır ve en fazla 60 dakika sürer.');
+    const banList = boxedList('Aktif engel yok'); bansGroup.add(banList);
+    const bans = keyedList(banList, ({ban, mode}) => {
+        const row = new Adw.ActionRow({title: ban.ip, subtitle: `${ban.reason} · bitiş ${when(ban.expires)}${ban.error ? `\n${ban.error}` : ''}`, use_markup: false});
+        row.add_suffix(tag(states[ban.state] || ban.state, toneOf(ban.state)));
+        const remove = iconButton('edit-delete-symbolic', 'Engeli kaldır', () => mutate('unban', {ip: ban.ip}, `${ban.ip} engeli kaldırıldı`));
+        remove.sensitive = mode !== 'monitor'; row.add_suffix(remove);
+        return row;
+    });
+
+    const allowGroup = group(content, 'Güvenilir adresler', 'Bu adresler hiçbir zaman engellenmez.');
+    const entryList = boxedList(''); allowGroup.add(entryList);
+    const entry = new Adw.EntryRow({title: 'IP veya CIDR ekle (ör. 192.168.1.0/24)', show_apply_button: true});
+    entry.connect('apply', () => { const prefix = entry.text.trim(); if (prefix) mutate('allowlist', {prefix, add: true}, `${prefix} eklendi`).then(() => { entry.text = ''; }); });
+    entryList.append(entry); controls.entry = entry;
+    const prefixList = boxedList('Liste boş'); prefixList.margin_top = 12; allowGroup.add(prefixList);
+    const prefixes = keyedList(prefixList, ({prefix}) => {
+        const row = new Adw.ActionRow({title: prefix, use_markup: false});
+        row.add_suffix(iconButton('edit-delete-symbolic', 'Listeden çıkar', () => mutate('allowlist', {prefix, add: false}, `${prefix} çıkarıldı`)));
+        return row;
+    });
+
+    return data => {
+        const mode = data.status.mode;
+        modeTag.label = modes[mode] || mode;
+        modeRow.subtitle = mode === 'monitor' ? 'Olaylar kaydedilir, engelleme yapılmaz. Engellemek için servisi manual modda başlat.' : mode === 'auto' ? 'Tekrarlanan SSH parola hatalarında kaynak 10 dakika engellenir.' : 'Engelleri sen başlatırsın.';
+        bans(data.bans.map(ban => ({key: ban.ip, ban, mode})));
+        prefixes(data.prefixes.map(prefix => ({key: prefix, prefix})));
+    };
+}
+
+function buildPages() {
+    for (const {key, title, icon} of pages) {
+        const {content, scroll} = pageShell();
+        const controls = {};
+        const update = {overview: overviewPage, events: eventsPage, changes: changesPage, protection: protectionPage}[key](content, controls);
+        viewStack.add_titled_with_icon(scroll, key, title, icon);
+        views.set(key, {update, scroll, controls});
     }
-    const scroll = new Gtk.ScrolledWindow({hexpand: true, vexpand: true, hscrollbar_policy: Gtk.PolicyType.NEVER}); scroll.set_child(content);
-    stack.add_named(scroll, key); views.set(key, {update, scroll, controls}); return views.get(key);
 }
 function navigate(key) {
-    const view = views.get(key) || createPage(key);
-    stack.visible_child_name = key;
-    for (const [name, w] of navButtons) name === key ? w.add_css_class('selected') : w.remove_css_class('selected');
-    if (snapshot) view.update(snapshot);
+    viewStack.visible_child_name = key;
+    if (snapshot) views.get(key).update(snapshot);
 }
+
 async function refresh() {
     if (!win) return;
     if (busy) { queued = true; return; }
@@ -279,23 +353,19 @@ async function refresh() {
     try {
         const requestedSensor = inventorySensor, requestedOffset = inventoryOffset;
         const data = await client.snapshot();
-        const [inventory, changes] = await Promise.all([client.api(`inventory?sensor=${encodeURIComponent(requestedSensor)}&offset=${requestedOffset}`), client.api('changes')]);
-        data.inventory = inventory; data.changes = changes.events;
-        data.inventorySensor = requestedSensor; data.inventoryOffset = requestedOffset;
-        const allowlist = await client.api('allowlist');
+        const [inventory, changes, allowlist] = await Promise.all([
+            client.api(`inventory?sensor=${encodeURIComponent(requestedSensor)}&offset=${requestedOffset}`),
+            client.api('changes'), client.api('allowlist')]);
         if (!win) return;
-        data.prefixes = allowlist.prefixes; snapshot = data;
+        Object.assign(data, {inventory, changes: changes.events, prefixes: allowlist.prefixes, inventorySensor: requestedSensor, inventoryOffset: requestedOffset});
+        snapshot = data;
         for (const view of views.values()) view.update(data);
-        connection.label = '● Yerel servis bağlı'; modeBadge.label = modes[data.status.mode] || data.status.mode;
-        status.label = `Son güncelleme ${new Date().toLocaleTimeString('tr-TR')} · Veriler bu bilgisayarda saklanır`;
-        notice.visible = false;
+        banner.revealed = false;
     } catch (error) {
         smokeFailed = true;
         if (win) {
-            connection.label = '○ Bağlantı kesildi';
-            notice.label = `${snapshot ? 'Gösterilen veriler güncel değil.' : 'Servise bağlanılamadı.'} ${error.message}\nServisi kontrol et: systemctl --user status memoshield-personal.service`;
-            notice.visible = true;
-            status.label = snapshot ? 'Son başarılı gözlemler gösteriliyor · Yenile ile tekrar dene' : 'Veri bekleniyor · Yenile ile tekrar dene';
+            banner.title = `${snapshot ? 'Gösterilen veriler güncel değil' : 'Servise bağlanılamadı'}: ${error.message}`;
+            banner.revealed = true;
         }
     } finally {
         busy = false;
@@ -303,129 +373,132 @@ async function refresh() {
         if (queued && win) { queued = false; await refresh(); }
     }
 }
+
 app.connect('activate', () => {
     if (win) { win.present(); return; }
-    Adw.StyleManager.get_default().color_scheme = Adw.ColorScheme.FORCE_DARK;
     const css = new Gtk.CssProvider();
     css.connect('parsing-error', (_p, _section, error) => { smokeFailed = true; printerr(`CSS: ${error.message}`); });
     css.load_from_path(GLib.build_filenamev([GLib.path_get_dirname(Gio.File.new_for_uri(import.meta.url).get_path()), 'style.css']));
     Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION);
     client = new Client(GLib.getenv('MEMOSHIELD_SOCKET') || '');
-    win = new Adw.ApplicationWindow({application: app, title: 'memOShield', default_width: 1080, default_height: 760});
-    const root = box(0), header = new Adw.HeaderBar();
-    header.set_title_widget(label('memOShield', 'brand', false));
-    refreshButton = button('Yenile', refresh); header.pack_end(refreshButton);
-    const menu = new Gtk.MenuButton({icon_name: 'open-menu-symbolic', tooltip_text: 'Sayfalar'});
-    const popover = new Gtk.Popover(), menuBox = box(6); popover.set_child(menuBox); menu.set_popover(popover); header.pack_start(menu);
-    root.append(header);
-    const line = new Gtk.Box(); line.add_css_class('rgb-line'); root.append(line);
-    const body = new Gtk.Box({vexpand: true});
-    const nav = box(8); nav.add_css_class('sidebar');
-    nav.append(icon('security-high-symbolic', 38)); nav.append(label('KENDİ ALANIN.\nKENDİ KONTROLÜN.', 'eyebrow'));
-    for (const [key, name] of Object.entries(names)) {
-        const b = new Gtk.Button(); const row = new Gtk.Box({spacing: 12}); row.append(icon(icons[key])); const title = label(name, '', false); title.selectable = false; row.append(title); b.set_child(row);
-        b.connect('clicked', () => navigate(key)); nav.append(b); navButtons.set(key, b);
-        menuBox.append(button(name, () => { navigate(key); popover.popdown(); }));
-    }
-    const spacer = box(); spacer.vexpand = true; nav.append(spacer);
-    nav.append(label('YEREL ÖNCELİKLİ', 'eyebrow')); nav.append(label('Verilerin senin cihazında.', 'muted'));
-    const sidebarScroll = new Gtk.ScrolledWindow({width_request: 224, vexpand: true, hscrollbar_policy: Gtk.PolicyType.NEVER});
-    sidebarScroll.set_child(nav); body.append(sidebarScroll);
-    const main = box(0); main.hexpand = true;
-    const bar = new Gtk.Box({spacing: 16}); bar.add_css_class('connection-bar');
-    connection = label('◌ Bağlanılıyor…', 'metadata'); connection.hexpand = true;
-    modeBadge = badge('Servis bekleniyor'); bar.append(connection); bar.append(modeBadge); main.append(bar);
-    notice = label('Sensör verileri yükleniyor…', 'notice'); main.append(notice);
-    stack = new Gtk.Stack({vexpand: true, hexpand: true, transition_type: Gtk.StackTransitionType.CROSSFADE, transition_duration: 120}); main.append(stack);
-    body.append(main); root.append(body);
-    status = label('Yerel servis bağlantısı kuruluyor…', 'status-line'); root.append(status); win.set_content(root);
-    let narrow;
-    win.add_tick_callback(() => {
-        const next = win.get_width() < 940;
-        if (next !== narrow) {
-            narrow = next; sidebarScroll.visible = !narrow; menu.visible = narrow;
-            for (const grid of responsiveGrids) grid.max_children_per_line = narrow ? 1 : 3;
-        }
-        return GLib.SOURCE_CONTINUE;
+
+    win = new Adw.ApplicationWindow({application: app, title: 'memOShield', default_width: 960, default_height: 720, width_request: 360, height_request: 400});
+    viewStack = new Adw.ViewStack({vexpand: true});
+    buildPages();
+
+    const header = new Adw.HeaderBar();
+    const switcher = new Adw.ViewSwitcher({stack: viewStack, policy: Adw.ViewSwitcherPolicy.WIDE});
+    header.set_title_widget(switcher);
+    refreshButton = iconButton('view-refresh-symbolic', 'Yenile (F5)', refresh);
+    header.pack_start(refreshButton);
+
+    banner = new Adw.Banner({button_label: 'Tekrar dene'});
+    banner.connect('button-clicked', refresh);
+    toasts = new Adw.ToastOverlay({child: viewStack});
+    const switcherBar = new Adw.ViewSwitcherBar({stack: viewStack});
+
+    const toolbar = new Adw.ToolbarView({content: toasts});
+    toolbar.add_top_bar(header); toolbar.add_top_bar(banner); toolbar.add_bottom_bar(switcherBar);
+    win.set_content(toolbar);
+
+    const narrow = new Adw.Breakpoint({condition: Adw.BreakpointCondition.parse('max-width: 640sp')});
+    narrow.add_setter(switcher, 'visible', false);
+    narrow.add_setter(switcherBar, 'reveal', true);
+    win.add_breakpoint(narrow);
+
+    const keys = new Gtk.EventControllerKey();
+    keys.connect('key-pressed', (_c, keyval, _code, state) => {
+        if (keyval === Gdk.KEY_F5 || (keyval === Gdk.KEY_r && (state & Gdk.ModifierType.CONTROL_MASK))) { refresh(); return true; }
+        return false;
     });
+    win.add_controller(keys);
+
+    viewStack.connect('notify::visible-child-name', () => { if (snapshot) views.get(viewStack.visible_child_name)?.update(snapshot); });
     win.connect('close-request', () => {
         if (timer) GLib.Source.remove(timer); timer = null;
-        client.close(); views.clear(); navButtons.clear(); responsiveGrids.length = 0; snapshot = null; win = null; return false;
+        client.close(); views.clear(); snapshot = null; win = null; return false;
     });
-    navigate('overview');
     timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 15, () => { refresh(); return GLib.SOURCE_CONTINUE; });
     win.present();
-    if (smoke) {
-        (async () => {
-            try {
-                await refresh();
-                if (!snapshot) throw new Error('No service snapshot');
-                for (const key of Object.keys(names)) { navigate(key); await refresh(); }
-                navigate('events');
-                const eventsView = views.get('events');
-                eventsView.controls.search.text = 'kept-search';
-                eventsView.controls.search.grab_focus();
-                const searchFocus = win.get_focus();
-                const first = eventsView.controls.rows.values().next().value;
-                if (first) first.widget.expanded = true;
-                await refresh();
-                if (win.get_focus() !== searchFocus) throw new Error('Keyboard focus lost on refresh');
-                if (eventsView.controls.search.text !== 'kept-search') throw new Error('Search lost on refresh');
-                if (first && (!first.widget.expanded || !first.widget.get_parent())) throw new Error('Event detail lost on refresh');
-                navigate('protection');
-                views.get('protection').controls.entry.text = '192.0.2.123';
-                const pending = refresh(); navigate('settings'); await pending;
-                if (stack.visible_child_name !== 'settings') throw new Error('Late response changed page');
-                if (views.get('protection').controls.entry.text !== '192.0.2.123') throw new Error('Address input lost');
-                const realSnapshot = client.snapshot.bind(client);
-                client.snapshot = async () => { throw new Error('Test connection interruption'); };
-                const previousFailure = smokeFailed;
-                await refresh();
-                if (!notice.visible || !notice.label.includes('güncel değil')) throw new Error('Missing stale-data warning');
-                smokeFailed = previousFailure; client.snapshot = realSnapshot;
-                await refresh();
-                if (notice.visible) throw new Error('Reconnect did not clear warning');
-                eventsView.controls.search.text = '';
-                navigate('changes');
-                const changesView = views.get('changes');
-                changesView.controls.tabs.visible_child_name = 'inventory';
-                const inventoryRow = changesView.controls.rows.values().next().value;
-                if (inventoryRow) inventoryRow.widget.expanded = true;
-                await refresh();
-                if (inventoryRow && (!inventoryRow.widget.expanded || !inventoryRow.widget.get_parent())) throw new Error('Inventory detail lost');
-                changesView.controls.sensor.selected = 3;
-                while (busy) await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => { resolve(); return GLib.SOURCE_REMOVE; }));
-                if (snapshot.inventorySensor !== 'files' || snapshot.inventory.items.some(item => item.sensor !== 'files')) throw new Error('Inventory filter failed');
-                changesView.controls.tabs.visible_child_name = 'history';
-                // Render optional QA captures from test data supplied by the isolated test service.
-                const captureDir = GLib.getenv('MEMOSHIELD_UI_CAPTURE_DIR');
-                if (captureDir) {
-                    for (const [width, height] of [[760, 600], [1080, 760], [1440, 900]]) {
-                        win.set_default_size(width, height);
-                        for (const key of Object.keys(names)) {
-                            navigate(key);
-                            await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => { resolve(); return GLib.SOURCE_REMOVE; }));
-                            const paintable = new Gtk.WidgetPaintable({widget: win});
-                            const shot = new Gtk.Snapshot(); paintable.snapshot(shot, win.get_width(), win.get_height());
-                            const node = shot.to_node();
-                            if (!node) throw new Error('Empty GTK snapshot');
-                            win.get_renderer().render_texture(node, null).save_to_png(`${captureDir}/${key}-${width}.png`);
-                            if (key === 'changes') {
-                                changesView.controls.tabs.visible_child_name = 'inventory';
-                                await new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => { resolve(); return GLib.SOURCE_REMOVE; }));
-                                const inventoryShot = new Gtk.Snapshot(); paintable.snapshot(inventoryShot, win.get_width(), win.get_height());
-                                win.get_renderer().render_texture(inventoryShot.to_node(), null).save_to_png(`${captureDir}/inventory-${width}.png`);
-                                changesView.controls.tabs.visible_child_name = 'history';
-                            }
-                        }
+    if (smoke) runSmoke();
+    else refresh();
+});
+
+const sleep = ms => new Promise(resolve => GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => { resolve(); return GLib.SOURCE_REMOVE; }));
+async function runSmoke() {
+    try {
+        await refresh();
+        if (!snapshot) throw new Error('No service snapshot');
+        for (const {key} of pages) { navigate(key); await refresh(); }
+        navigate('events');
+        const eventsView = views.get('events');
+        eventsView.controls.search.text = 'kept-search';
+        eventsView.controls.search.grab_focus();
+        const searchFocus = win.get_focus();
+        const first = eventsView.controls.rows.values().next().value;
+        if (first) first.widget.expanded = true;
+        await refresh();
+        if (win.get_focus() !== searchFocus) throw new Error('Keyboard focus lost on refresh');
+        if (eventsView.controls.search.text !== 'kept-search') throw new Error('Search lost on refresh');
+        if (first && (!first.widget.expanded || !first.widget.get_parent())) throw new Error('Event detail lost on refresh');
+        navigate('protection');
+        views.get('protection').controls.entry.text = '192.0.2.123';
+        const pending = refresh(); navigate('overview'); await pending;
+        if (viewStack.visible_child_name !== 'overview') throw new Error('Late response changed page');
+        if (views.get('protection').controls.entry.text !== '192.0.2.123') throw new Error('Address input lost');
+        const realSnapshot = client.snapshot.bind(client);
+        client.snapshot = async () => { throw new Error('Test connection interruption'); };
+        const previousFailure = smokeFailed;
+        await refresh();
+        if (!banner.revealed || !banner.title.includes('güncel değil')) throw new Error('Missing stale-data warning');
+        smokeFailed = previousFailure; client.snapshot = realSnapshot;
+        await refresh();
+        if (banner.revealed) throw new Error('Reconnect did not clear warning');
+        eventsView.controls.search.text = '';
+        navigate('changes');
+        const changesView = views.get('changes');
+        changesView.controls.tabs.visible_child_name = 'inventory';
+        const inventoryRow = changesView.controls.rows?.values().next().value;
+        if (inventoryRow) inventoryRow.widget.expanded = true;
+        await refresh();
+        if (inventoryRow && (!inventoryRow.widget.expanded || !inventoryRow.widget.get_parent())) throw new Error('Inventory detail lost');
+        changesView.controls.sensor.selected = 5; // files
+        while (busy) await sleep(20);
+        if (snapshot.inventorySensor !== 'files' || snapshot.inventory.items.some(item => item.sensor !== 'files')) throw new Error('Inventory filter failed');
+        changesView.controls.sensor.selected = 0;
+        while (busy) await sleep(20);
+        changesView.controls.tabs.visible_child_name = 'history';
+        // Optional QA captures, rendered from the isolated test service's data.
+        const captureDir = GLib.getenv('MEMOSHIELD_UI_CAPTURE_DIR');
+        if (captureDir) {
+            const scheme = GLib.getenv('MEMOSHIELD_UI_SCHEME');
+            if (scheme) Adw.StyleManager.get_default().color_scheme = scheme === 'dark' ? Adw.ColorScheme.FORCE_DARK : Adw.ColorScheme.FORCE_LIGHT;
+            for (const [width, height] of [[420, 760], [960, 720]]) {
+                win.set_default_size(width, height);
+                for (const {key} of pages) {
+                    navigate(key);
+                    await sleep(300);
+                    const capture = name => {
+                        const shot = new Gtk.Snapshot();
+                        new Gtk.WidgetPaintable({widget: win}).snapshot(shot, win.get_width(), win.get_height());
+                        const node = shot.to_node();
+                        if (!node) throw new Error('Empty GTK snapshot');
+                        win.get_renderer().render_texture(node, null).save_to_png(`${captureDir}/${name}-${width}.png`);
+                    };
+                    capture(key);
+                    if (key === 'changes') {
+                        changesView.controls.tabs.visible_child_name = 'inventory'; await sleep(300);
+                        capture('inventory');
+                        changesView.controls.tabs.visible_child_name = 'history';
                     }
                 }
-                if (smokeFailed) throw new Error('Native window failed to load service data or CSS');
-                print('Native GTK pages: PASS');
-            } catch (error) { smokeFailed = true; printerr(error.message); }
-            if (timer) GLib.Source.remove(timer); timer = null; client.close(); app.quit();
-        })();
-    } else refresh();
-});
+            }
+        }
+        if (smokeFailed) throw new Error('Native window failed to load service data or CSS');
+        print('Native GTK pages: PASS');
+    } catch (error) { smokeFailed = true; printerr(error.stack || error.message); }
+    if (timer) GLib.Source.remove(timer); timer = null; client.close(); app.quit();
+}
+
 app.run([System.programInvocationName, ...ARGV]);
 if (smoke && smokeFailed) System.exit(1);

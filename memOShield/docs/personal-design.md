@@ -58,6 +58,6 @@ SSH Include/Match kurallarının etkin anlamını çözümleme hâlâ sonraki a�
 
 ## Doğrulama
 
-Go testleri gerçek SQLite, SSH kaynak doğrulaması, zaman pencereleri, tekrar önleme, EVE partial-write/rotation ve firewall hata durumlarını kapsar. Yerel istemci testi gerçek Unix socket ve GJS/libsoup kullanır. İsteğe bağlı GTK smoke testi beş sayfayı açar. HTTP protokol birim testleri yalnızca test sunucusunda auth/Origin/Host/SSE davranışını sınar; üretim servisi TCP açmaz.
+Go testleri gerçek SQLite, SSH kaynak doğrulaması, zaman pencereleri, tekrar önleme, EVE partial-write/rotation ve firewall hata durumlarını kapsar. Yerel istemci testi gerçek Unix socket ve GJS/libsoup kullanır. İsteğe bağlı GTK smoke testi dört sayfayı açar. HTTP protokol birim testleri yalnızca test sunucusunda auth/Origin/Host/SSE davranışını sınar; üretim servisi TCP açmaz.
 
 Kurulum: [deployment.md](deployment.md). Güven sınırları: [SECURITY.md](../SECURITY.md).

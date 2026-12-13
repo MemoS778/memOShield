@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -96,9 +97,9 @@ func TestOfflineFileStartupChangesAndReadFailure(t *testing.T) {
 	ctx := context.Background()
 	scan := func(sensor string, want int) {
 		t.Helper()
-		items, err := scanPath(root)
-		if err != nil {
-			t.Fatal(err)
+		items, denied, err := scanPath(root)
+		if err != nil || len(denied) != 0 {
+			t.Fatal(denied, err)
 		}
 		n, err := s.ApplyInventory(ctx, sensor, root, items, time.Now().UTC())
 		if err != nil || n != want {
@@ -122,8 +123,12 @@ func TestOfflineFileStartupChangesAndReadFailure(t *testing.T) {
 	scan("startup", 1)
 	if os.Getuid() != 0 {
 		os.Chmod(path, 0000)
-		if _, err := scanPath(root); err == nil {
-			t.Fatal("unreadable file accepted")
+		items, denied, err := scanPath(root)
+		if err != nil || len(items) != 0 || len(denied) != 1 || denied[0] != path {
+			t.Fatal("unreadable file not reported as denied", items, denied, err)
+		}
+		if n, err := s.applyInventory(ctx, "startup", root, items, time.Now().UTC(), false); err != nil || n != 0 {
+			t.Fatal("permission limit reported as change", n, err)
 		}
 		view, _ := s.Inventory("startup", 0)
 		if len(view.Items) != 1 {
@@ -150,7 +155,7 @@ func TestFileSymlinksAndNonblockingSpecialFiles(t *testing.T) {
 	if err := os.Symlink("/dev/null", masked); err != nil {
 		t.Fatal(err)
 	}
-	items, err := scanPath(root)
+	items, _, err := scanPath(root)
 	if err != nil || len(items) != 1 || items[0].Values["link"] != "/dev/null" {
 		t.Fatal(items, err)
 	}
@@ -158,7 +163,7 @@ func TestFileSymlinksAndNonblockingSpecialFiles(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := scanPath(root); err == nil {
+	if _, _, err := scanPath(root); err == nil {
 		t.Fatal("FIFO was not rejected")
 	}
 }
@@ -329,9 +334,13 @@ func TestLiveProcAndNewListeningPort(t *testing.T) {
 	if _, err := s.ApplyInventory(ctx, "listeners", "live", initial, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	// Loopback ephemeral ports are treated as per-run IPC; use a fixed service port.
+	var listener net.Listener
+	for port := 20000; port < 20100 && listener == nil; port++ {
+		listener, _ = net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+	}
+	if listener == nil {
+		t.Skip("no free non-ephemeral loopback port")
 	}
 	defer listener.Close()
 	observed, _, err := scanNetwork(root, processes, os.Getuid())
@@ -395,5 +404,108 @@ func TestEndpointCycleWithoutSSH(t *testing.T) {
 		if statuses[name].State == "disabled" {
 			t.Fatal("sensor never attempted", name)
 		}
+	}
+}
+
+func TestTransientListenersAreIgnored(t *testing.T) {
+	addr := func(s string) netip.AddrPort { return netip.MustParseAddrPort(s) }
+	for _, c := range []struct {
+		protocol, local string
+		transient       bool
+	}{
+		{"udp", "224.0.0.251:5353", true},
+		{"udp6", "[fe80::1]:546", true},
+		{"udp", "0.0.0.0:68", true},
+		{"udp", "192.168.1.201:57192", true},
+		{"tcp", "127.0.0.1:57343", true},
+		{"tcp", "127.0.0.1:631", false},
+		{"tcp", "0.0.0.0:37842", false},
+		{"tcp", "0.0.0.0:27036", false},
+		{"udp", "0.0.0.0:5353", false},
+	} {
+		if got := transientListener(c.protocol, addr(c.local), 32768, 60999); got != c.transient {
+			t.Errorf("%s %s: transient=%v want %v", c.protocol, c.local, got, c.transient)
+		}
+	}
+}
+
+func TestVolatileInventoryRetentionWithoutRemovalEvents(t *testing.T) {
+	s, _, _ := fixture(t, "monitor")
+	ctx := context.Background()
+	now := time.Now().UTC()
+	policy := inventoryPolicy{expire: time.Hour}
+	apply := func(at time.Time, want int, ids ...string) {
+		t.Helper()
+		items := []Observation{}
+		for _, id := range ids {
+			items = append(items, observation(id, "1"))
+		}
+		if n, err := s.applyInventoryPolicy(ctx, "listeners", "net", items, at, policy); err != nil || n != want {
+			t.Fatalf("changes=%d err=%v want=%d", n, err, want)
+		}
+	}
+	apply(now, 0, "steam")
+	apply(now.Add(time.Minute), 0)            // closed: no "removed" event
+	apply(now.Add(2*time.Minute), 0, "steam") // reopened within retention: no event
+	apply(now.Add(3*time.Minute), 1, "steam", "new")
+	apply(now.Add(2*time.Hour), 0) // stale objects drop silently
+	view, _ := s.Inventory("listeners", 0)
+	if len(view.Items) != 0 {
+		t.Fatal("stale objects retained", view.Items)
+	}
+	apply(now.Add(3*time.Hour), 1, "steam") // truly new again after expiry
+	events, _ := s.EndpointEvents()
+	for _, event := range events {
+		if event.Kind == "endpoint_removed" {
+			t.Fatal("volatile sensor emitted removal event")
+		}
+	}
+}
+
+func TestUnchangedScanSkipsReferenceRewrite(t *testing.T) {
+	s, _, _ := fixture(t, "monitor")
+	ctx := context.Background()
+	now := time.Now().UTC()
+	items := []Observation{observation("a", "1")}
+	if _, err := s.ApplyInventory(ctx, "files", "f", items, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ApplyInventory(ctx, "files", "f", items, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := s.Inventory("files", 0)
+	if !view.Items[0].LastSeen.Equal(now) || !view.Scopes[0].Observed.Equal(now.Add(time.Minute).Truncate(time.Millisecond)) {
+		t.Fatal("unchanged scan rewrote reference or lost observed time", view)
+	}
+	if _, err := s.ApplyInventory(ctx, "files", "f", items, now.Add(inventoryRefresh)); err != nil {
+		t.Fatal(err)
+	}
+	view, _ = s.Inventory("files", 0)
+	if !view.Items[0].LastSeen.Equal(now.Add(inventoryRefresh)) {
+		t.Fatal("LastSeen never refreshed")
+	}
+}
+
+func TestMigrationDropsLegacyConnections(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	s.ApplyInventory(ctx, "connections", "current-network-namespace", nil, now)
+	s.ApplyInventory(ctx, "connections", "current-network-namespace", []Observation{observation("tcp:x:1.2.3.4:443", "1")}, now)
+	s.SaveCheckpoint("schema_version", "1")
+	s.Close()
+	s, err = OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	view, _ := s.Inventory("connections", 0)
+	events, _ := s.EndpointEvents()
+	if len(view.Scopes) != 0 || len(events) != 0 {
+		t.Fatal("legacy connections kept", view, events)
 	}
 }
