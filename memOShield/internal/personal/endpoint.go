@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -86,10 +87,27 @@ func scanFirewall(ctx context.Context) ([]Observation, error) {
 	cmd.Stdout = &output
 	cmd.Stderr = &errors
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("nftables okunamadı (mevcut kullanıcıda CAP_NET_ADMIN yetkisi olmayabilir): %w", err)
+		if strings.Contains(errors.String(), "Operation not permitted") {
+			return nil, errFirewallPrivilege
+		}
+		return nil, fmt.Errorf("nftables okunamadı: %w", err)
 	}
 	return firewallObservation(output.Bytes())
 }
+
+var errFirewallPrivilege = fmt.Errorf("nftables kurallarını okumak root (CAP_NET_ADMIN) gerektirir")
+
+// Retention for volatile sensors. Objects that disappear are kept silently and
+// dropped after this long without being seen; reappearing within the window
+// produces no event. "Removed" events are reserved for startup entries and files.
+const (
+	listenerRetention = 7 * 24 * time.Hour
+	programRetention  = 30 * 24 * time.Hour
+)
+
+// connectionScope replaced the per-remote-address "current-network-namespace"
+// scope (see migrations in store.go).
+const connectionScope = "programs"
 
 // Endpoint sensors only observe. They do not call Ingest's SSH decision path or
 // a privileged helper, even when the existing SSH mode is auto.
@@ -113,14 +131,20 @@ func (e *Engine) scanEndpoint(ctx context.Context) {
 	}{{"startup", startup}, {"files", files}} {
 		failures, changes := 0, 0
 		detail := ""
+		denied := []string{}
 		for _, path := range group.paths {
 			if ctx.Err() != nil {
 				return
 			}
-			items, err := scanPath(path)
-			if err == nil {
+			items, unreadable, err := scanPath(path)
+			if err == nil && len(unreadable) > 0 {
+				denied = append(denied, unreadable...)
+			}
+			// A scope that is entirely unreadable is skipped: an empty reference
+			// would turn every object into "added" once access becomes possible.
+			if err == nil && !(len(items) == 0 && len(unreadable) > 0) {
 				var n int
-				n, err = e.store.ApplyInventory(ctx, group.name, path, items, time.Now().UTC())
+				n, err = e.store.applyInventory(ctx, group.name, path, items, time.Now().UTC(), len(unreadable) == 0)
 				changes += n
 			}
 			if err != nil {
@@ -130,9 +154,12 @@ func (e *Engine) scanEndpoint(ctx context.Context) {
 				}
 			}
 		}
-		if failures > 0 {
+		switch {
+		case failures > 0:
 			e.Status(group.name, "warning", fmt.Sprintf("%d/%d kapsam okunamadı; bu kapsamlarda önceki gözlemler korundu. %s", failures, len(group.paths), detail))
-		} else {
+		case len(denied) > 0:
+			e.Status(group.name, "limited", fmt.Sprintf("%d kapsam izleniyor; %d değişiklik. Root yetkisi gerektiren %d yol kapsam dışı: %s", len(group.paths), changes, len(denied), summarizePaths(denied)))
+		default:
 			e.Status(group.name, "watching", fmt.Sprintf("%d kapsam tarandı; %d değişiklik. İlk tarama başlangıç referansıdır, güvenli durum onayı değildir.", len(group.paths), changes))
 		}
 	}
@@ -143,37 +170,40 @@ func (e *Engine) scanEndpoint(ctx context.Context) {
 	if procErr != nil {
 		e.Status("processes", "error", procErr.Error())
 	} else {
-		_, err := e.store.applyInventory(ctx, "processes", "current-user", proc.Items, time.Now().UTC(), !proc.Incomplete)
-		if err != nil {
+		_, err := e.store.applyInventoryPolicy(ctx, "processes", "current-user", proc.Items, time.Now().UTC(), inventoryPolicy{expire: programRetention})
+		detail := fmt.Sprintf("Bu kullanıcıya ait %d yürütülebilir dosya çalışıyor. Yalnız ilk kez görülen programlar olay üretir; 30 gün görülmeyenler envanterden düşer.", len(proc.Items))
+		if proc.Restricted > 0 {
+			detail += fmt.Sprintf(" %d süreç incelemeye kapalı (ör. anahtarlık); bu normaldir.", proc.Restricted)
+		}
+		switch {
+		case err != nil:
 			e.Status("processes", "error", err.Error())
-		} else if proc.Incomplete {
-			e.Status("processes", "warning", "Bazı süreçler okunamadı. Görülebilen bu kullanıcıya ait programlar kaydedildi; görünmeyen önceki kayıtlar kaldırılmadı.")
-		} else {
-			e.Status("processes", "watching", fmt.Sprintf("Bu kullanıcıya ait %d yürütülebilir dosya gözlendi. Diğer kullanıcılar ve taramalar arasında biten süreçler kapsam dışıdır.", len(proc.Items)))
+		case proc.Incomplete:
+			e.Status("processes", "warning", "Bazı süreçler beklenmeyen bir hatayla okunamadı. "+detail)
+		default:
+			e.Status("processes", "watching", detail)
 		}
 	}
 	listeners, connections, netErr := scanNetwork("/proc", proc, os.Getuid())
-	for _, group := range []struct {
-		name  string
-		items []Observation
-	}{{"listeners", listeners}, {"connections", connections}} {
-		err := netErr
-		if err == nil && group.name == "connections" && procErr != nil {
-			err = procErr
-		}
-		if err == nil {
-			_, err = e.store.applyInventory(ctx, group.name, "current-network-namespace", group.items, time.Now().UTC(), group.name == "listeners" || !proc.Incomplete)
-		}
-		if err != nil {
-			e.Status(group.name, "warning", "Tarama tamamlanamadı; önceki gözlemler korundu: "+err.Error())
-		} else if group.name == "connections" {
-			e.Status(group.name, "watching", "Bu kullanıcının görünür TCP/UDP uzak uçları. Bağlantı yönü kesin değil; kısa ömürlü bağlantılar ve diğer ağ namespace'leri görülmeyebilir.")
-			if proc.Incomplete {
-				e.Status(group.name, "warning", "Süreç eşlemesi kısmi; önceki görünmeyen bağlantılar kaldırılmadı. Yalnız bu kullanıcı ve mevcut ağ namespace'i izlenir.")
-			}
-		} else {
-			e.Status(group.name, "watching", fmt.Sprintf("%d TCP dinleyicisi / bağlı olmayan UDP soketi; mevcut ağ namespace'i. Açık port tek başına saldırı değildir.", len(group.items)))
-		}
+	if netErr == nil {
+		_, netErr = e.store.applyInventoryPolicy(ctx, "listeners", "current-network-namespace", listeners, time.Now().UTC(), inventoryPolicy{expire: listenerRetention})
+	}
+	if netErr != nil {
+		e.Status("listeners", "warning", "Tarama tamamlanamadı; önceki gözlemler korundu: "+netErr.Error())
+	} else {
+		e.Status("listeners", "watching", fmt.Sprintf("%d dinleme noktası açık. Geçici istemci soketleri ve loopback'teki rastgele portlar sayılmaz; kapanan portlar 7 gün sessizce tutulur.", len(listeners)))
+	}
+	connErr := netErr
+	if connErr == nil && procErr != nil {
+		connErr = procErr
+	}
+	if connErr == nil {
+		_, connErr = e.store.applyInventoryPolicy(ctx, "connections", connectionScope, connections, time.Now().UTC(), inventoryPolicy{expire: programRetention})
+	}
+	if connErr != nil {
+		e.Status("connections", "warning", "Tarama tamamlanamadı; önceki gözlemler korundu: "+connErr.Error())
+	} else {
+		e.Status("connections", "watching", fmt.Sprintf("Şu an %d program ağ kullanıyor. Yalnız ilk kez internete çıkan programlar olay üretir; kısa ömürlü bağlantılar görülmeyebilir.", len(connections)))
 	}
 	if ctx.Err() != nil {
 		return
@@ -182,9 +212,19 @@ func (e *Engine) scanEndpoint(ctx context.Context) {
 	if err == nil {
 		_, err = e.store.ApplyInventory(ctx, "firewall_rules", "nftables", rules, time.Now().UTC())
 	}
-	if err != nil {
-		e.Status("firewall_rules", "warning", err.Error()+"; eski gözlemler korunur. Yetki otomatik yükseltilmez.")
-	} else {
+	switch {
+	case err == errFirewallPrivilege:
+		e.Status("firewall_rules", "limited", err.Error()+"; kullanıcı servisinde bu sensör pasif. Yetki otomatik yükseltilmez.")
+	case err != nil:
+		e.Status("firewall_rules", "warning", err.Error()+"; eski gözlemler korunur.")
+	default:
 		e.Status("firewall_rules", "watching", "nftables kuralları salt okunur izleniyor; legacy iptables ve diğer namespace'ler kapsam dışıdır.")
 	}
+}
+
+func summarizePaths(paths []string) string {
+	if len(paths) <= 3 {
+		return strings.Join(paths, ", ")
+	}
+	return fmt.Sprintf("%s ve %d yol daha", strings.Join(paths[:3], ", "), len(paths)-3)
 }

@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,7 +19,8 @@ import (
 type processView struct {
 	Items      []Observation
 	Owners     map[string]string // socket inode -> executable; available only for this UID
-	Incomplete bool
+	Incomplete bool              // an unexpected read error occurred
+	Restricted int               // own processes that deny inspection (non-dumpable, e.g. keyrings); expected
 }
 
 func scanProcesses(root string, uid int) (processView, error) {
@@ -58,12 +62,20 @@ func scanProcesses(root string, uid int) (processView, error) {
 		if os.IsNotExist(err) {
 			continue
 		}
+		if errors.Is(err, fs.ErrPermission) {
+			out.Restricted++
+			continue
+		}
 		if err != nil {
 			out.Incomplete = true
 			continue
 		}
 		fds, err := os.ReadDir(filepath.Join(dir, "fd"))
 		if os.IsNotExist(err) {
+			continue
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			out.Restricted++
 			continue
 		}
 		if err != nil {
@@ -198,11 +210,55 @@ func parseProcNet(data []byte, protocol string) ([]observedSocket, error) {
 	}
 	return out, scanner.Err()
 }
+
+// ephemeralPorts reads the kernel's local port range used for client sockets.
+func ephemeralPorts(root string) (low, high uint16) {
+	low, high = 32768, 60999
+	data, _, err := boundedFile(filepath.Join(root, "sys", "net", "ipv4", "ip_local_port_range"), 256)
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 {
+		return
+	}
+	a, errA := strconv.ParseUint(fields[0], 10, 16)
+	b, errB := strconv.ParseUint(fields[1], 10, 16)
+	if errA != nil || errB != nil || a == 0 || a > b {
+		return
+	}
+	return uint16(a), uint16(b)
+}
+
+// transientListener reports sockets that look like listeners in /proc/net but
+// are client-side or short-lived by nature. Reporting them produced thousands
+// of meaningless added/removed events:
+//   - multicast group memberships (mDNS 224.0.0.251:5353 joined by browsers),
+//   - DHCP/DHCPv6 client sockets (UDP 68/546),
+//   - unconnected UDP client sockets on ephemeral ports (DNS, QUIC, games),
+//   - loopback-only TCP listeners on ephemeral ports (per-run app IPC).
+//
+// Ephemeral-port TCP listeners on reachable addresses are still reported.
+func transientListener(protocol string, local netip.AddrPort, low, high uint16) bool {
+	addr, port := local.Addr(), local.Port()
+	udp := strings.HasPrefix(protocol, "udp")
+	if addr.IsMulticast() || (udp && (port == 68 || port == 546)) {
+		return true
+	}
+	ephemeral := port >= low && port <= high
+	return ephemeral && (udp || addr.IsLoopback())
+}
+
 func scanNetwork(root string, processes processView, uid int) (listeners, connections []Observation, err error) {
 	listeners = []Observation{}
 	connections = []Observation{}
+	low, high := ephemeralPorts(root)
 	seenListen := map[string]bool{}
-	seenConnect := map[string]bool{}
+	type programUse struct {
+		remotes map[string]bool
+		sample  string
+	}
+	programs := map[string]*programUse{}
 	for _, protocol := range []string{"tcp", "tcp6", "udp", "udp6"} {
 		data, _, readErr := boundedFile(filepath.Join(root, "net", protocol), 8<<20)
 		if readErr != nil {
@@ -216,7 +272,7 @@ func scanNetwork(root string, processes processView, uid int) (listeners, connec
 			isUDP := strings.HasPrefix(protocol, "udp")
 			if (!isUDP && socket.State == "0A") || (isUDP && socket.Remote.Port() == 0 && socket.Remote.Addr().IsUnspecified()) {
 				id := protocol + ":" + socket.Local.String() + ":" + socket.UID
-				if !seenListen[id] {
+				if !seenListen[id] && !transientListener(protocol, socket.Local, low, high) {
 					reason := "Yeni dinleme noktası; tek başına saldırı kanıtı değildir. UDP kaydı bağlı olmayan bir yerel sokettir."
 					level := "low"
 					if !socket.Local.Addr().IsLoopback() {
@@ -234,12 +290,30 @@ func scanNetwork(root string, processes processView, uid int) (listeners, connec
 			if program == "" {
 				program = "Süreç bilgisi erişilemiyor"
 			}
-			id := protocol + ":" + program + ":" + socket.Remote.String()
-			if !seenConnect[id] {
-				connections = append(connections, Observation{ID: id, Label: program + " → " + socket.Remote.String(), Values: map[string]string{"protocol": protocol, "remote": socket.Remote.String(), "executable": program, "uid": socket.UID}, Reason: "Bu kullanıcıya ait uzak uç bağlantısı. Anlık soket verisi bağlantıyı kimin başlattığını veya programın güvenilirliğini kanıtlamaz.", Severity: "info"})
-				seenConnect[id] = true
+			use := programs[program]
+			if use == nil {
+				use = &programUse{remotes: map[string]bool{}}
+				programs[program] = use
+			}
+			remote := socket.Remote.String()
+			use.remotes[remote] = true
+			if use.sample == "" || remote < use.sample {
+				use.sample = remote
 			}
 		}
 	}
+	// One object per program: remote addresses churn constantly (CDNs, QUIC),
+	// so only "this program used the network for the first time" is an event.
+	// Remote details live in the label, which is not compared for changes.
+	for program, use := range programs {
+		connections = append(connections, Observation{
+			ID:       strconv.Itoa(uid) + ":" + program,
+			Label:    fmt.Sprintf("%s → %d uzak uç (ör. %s)", program, len(use.remotes), use.sample),
+			Values:   map[string]string{"executable": program, "uid": strconv.Itoa(uid)},
+			Reason:   "Bu program bu kullanıcı adına ilk kez ağ bağlantısı kurarken görüldü. Bağlantıyı kimin başlattığını veya programın güvenilirliğini kanıtlamaz.",
+			Severity: "info",
+		})
+	}
+	sort.Slice(connections, func(i, j int) bool { return connections[i].ID < connections[j].ID })
 	return listeners, connections, nil
 }

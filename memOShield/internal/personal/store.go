@@ -68,7 +68,42 @@ CREATE TABLE IF NOT EXISTS personal_checkpoints (source TEXT PRIMARY KEY, value 
 		db.Close()
 		return nil, err
 	}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
+}
+
+const schemaVersion = "2"
+
+// migrate upgrades stored data whose meaning changed between releases.
+//
+// v2: connections were keyed per remote address and retained forever when
+// process visibility was partial, growing toward the 10000-object limit and
+// producing one event per new CDN address. They are now keyed per program.
+// The old reference and its events cannot be mapped to the new objects, so
+// both are dropped; the next scan becomes the new baseline without events.
+func (s *Store) migrate() error {
+	current, err := s.Checkpoint("schema_version")
+	if err != nil || current >= schemaVersion {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, statement := range []string{
+		`DELETE FROM personal_inventory WHERE sensor='connections' AND scope<>'` + connectionScope + `'`,
+		`DELETE FROM personal_events WHERE source='connections'`,
+		`INSERT INTO personal_checkpoints(source,value) VALUES('schema_version','` + schemaVersion + `') ON CONFLICT(source) DO UPDATE SET value=excluded.value`,
+	} {
+		if _, err := tx.Exec(statement); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Close() error { return s.db.Close() }

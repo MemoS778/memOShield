@@ -1,10 +1,10 @@
 # memOShield masaüstü
 
-GTK4/libadwaita ile koyu gece mavisi yüzeyler ve turkuaz–mavi–mor–pembe RGB vurgular kullanan yerel uygulama. WebView, tarayıcı paneli veya TCP dinleyicisi yoktur. GNOME eklentisi yalnızca kısa durum, son üç olay ve uygulamayı açma işlevi sunar. Pencereyi kapatmak arka plan servisini durdurmaz.
+Standart GTK4/libadwaita bileşenleriyle yazılmış yerel uygulama; sistemin açık/koyu tema tercihini izler. WebView, tarayıcı paneli veya TCP dinleyicisi yoktur. GNOME eklentisi yalnızca kısa durum, son üç olay ve uygulamayı açma işlevi sunar. Pencereyi kapatmak arka plan servisini durdurmaz.
 
 ## Gereksinimler
 
-İlk doğrulama hedefi CachyOS/Arch + GNOME 51: Go 1.26+, GJS, GTK 4.10+, libadwaita, libsoup 3. Native pencere GNOME Shell'e bağımlı değildir; Hyprland üzerinde ayrı doğrulama henüz yapılmadı. Diğer dağıtımlar sonraki aşamadır.
+İlk doğrulama hedefi CachyOS/Arch + GNOME 51: Go 1.26+, GJS, GTK 4.10+, libadwaita 1.6+, libsoup 3. Native pencere GNOME Shell'e bağımlı değildir; Hyprland üzerinde ayrı doğrulama henüz yapılmadı. Diğer dağıtımlar sonraki aşamadır.
 
 ## Kurulum
 
@@ -39,17 +39,16 @@ Gerekirse oturumu kapatıp açın. Eklenti ayarlarında özel socket ve anahtar 
 
 ## Görünüm ve kullanım
 
-RGB geçişleri marka çizgisinde, genel bakış kartında ve seçili gezinmede dekoratif olarak kullanılır. Hata ve önem seviyeleri ayrıca metin ve durum renkleriyle gösterilir; sürekli yanıp sönen animasyon yoktur. 940 pikselden dar pencerelerde sayfalar başlıktaki menüden açılır ve özet kartları tek sütuna iner.
+Arayüz GNOME tasarım kılavuzunu izler: başlıkta sayfa seçici, gruplanmış listeler, bağlantı koptuğunda üstte bir uyarı şeridi ve işlem sonuçları için kısa bildirimler. Özel stil yalnızca durum etiketleridir; durum her zaman metinle de yazılır. 640 pikselden dar pencerelerde sayfa seçici alta iner. `F5` veya `Ctrl+R` yeniler.
 
 Olay satırları kanıtları ve IP işlemlerini görmek için açılabilir. Periyodik yenileme arama metnini, adres girdisini, aynı olayın açık ayrıntısını ve sayfa gezinmesini korur. Bağlantı kesildiğinde son alınan veriler güncel olmadığı belirtilerek ekranda tutulur. Arama ve dışa aktarım en yeni 200 olayla sınırlıdır.
 
 ## Mevcut ekranlar
 
-- Genel bakış: son olaylar ve sensör durumları.
-- Olay geçmişi: en yeni 200 olay, güvenilir liste ve süreli engel işlemleri.
-- Koruma: engel durumları ve güvenilir IP/CIDR yönetimi.
-- Ayarlar: bağlantı ve sensör tanılama; servis modu burada değiştirilemez.
-- Değişiklikler: en yeni 200 yerel değişiklik, eski/yeni kanıtlar ve sensöre göre süzülebilen, 200 nesnelik sayfalı kalıcı envanter. İlk referans taraması olay üretmez; [sensör kapsamları](../docs/endpoint-monitoring.md).
+- Genel bakış: tek satırlık durum özeti, son olaylar, sensör durumları ve servis bilgisi (mod, socket yolu).
+- Değişiklikler: en yeni 200 yerel değişiklik (önce/sonra değerleriyle) ve sensöre göre süzülebilen, 200 nesnelik sayfalı envanter.
+- Olaylar: en yeni 200 olayda arama, JSON dışa aktarma, güvenilir listeye ekleme ve süreli engel.
+- Koruma: çalışma modu, süreli engeller ve güvenilir IP/CIDR yönetimi; servis modu buradan değiştirilemez. İlk referans taraması olay üretmez; [sensör kapsamları](../docs/endpoint-monitoring.md).
 
 `monitor` modunda engelleme kapalıdır. Gerçek engelleme ayrı firewall yardımcısı gerektirir. `applied` son başarılı nft işlemini gösterir, kesintisiz bağımsız trafik doğrulaması değildir. SSH/Suricata/helper kurulumu için [deployment.md](../docs/deployment.md).
 
@@ -62,6 +61,6 @@ glib-compile-schemas --strict --dry-run desktop/gnome/schemas
 MEMOSHIELD_UI_TEST=1 go test -count=1 -run TestNativeUnixSocketClient ./internal/personal
 ```
 
-Son komut grafik oturumu veya Xvfb gerektirir. Geçici SQLite, özel Unix socket, gerçek GJS/libsoup istemcisi ve GTK sayfalarını kullanır; kişisel verileri veya host firewall'u değiştirmez. GTK testi arama ve açık olay ayrıntısının korunmasını, adres girdisini, geç yanıt sırasında sayfa değişimini ve bağlantı kesilip yeniden kurulmasını da kontrol eder. Görsel/erişilebilirlik denetiminin yerine geçmez. İsteğe bağlı `MEMOSHIELD_UI_CAPTURE_DIR` mevcut bir dizini gösterirse smoke testi beş sayfanın 760, 1080 ve 1440 piksel genişliklerde PNG görüntülerini kaydeder; yalnızca geçici test verileriyle kullanın.
+Son komut grafik oturumu veya Xvfb gerektirir. Geçici SQLite, özel Unix socket, gerçek GJS/libsoup istemcisi ve GTK sayfalarını kullanır; kişisel verileri veya host firewall'u değiştirmez. GTK testi arama ve açık olay ayrıntısının korunmasını, adres girdisini, geç yanıt sırasında sayfa değişimini ve bağlantı kesilip yeniden kurulmasını da kontrol eder. Görsel/erişilebilirlik denetiminin yerine geçmez. İsteğe bağlı `MEMOSHIELD_UI_CAPTURE_DIR` mevcut bir dizini gösterirse smoke testi dört sayfanın 420 ve 960 piksel genişliklerde PNG görüntülerini kaydeder (`MEMOSHIELD_UI_SCHEME=light|dark` temayı seçer); yalnızca geçici test verileriyle kullanın.
 
 Kaldırma: `~/.local/bin/memoshield-desktop`, `$XDG_DATA_HOME/memoshield` ve `$XDG_DATA_HOME/applications/io.github.MemoS778.memOShield.desktop` dosyalarını kaldırın (`XDG_DATA_HOME` varsayılanı `~/.local/share`). Bu işlem servis veya olay veritabanını silmez.

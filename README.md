@@ -2,7 +2,7 @@
 
 **SSH kapalıyken de çalışan Linux güvenlik kontrol merkezi.** Bilgisayarındaki portları, başlangıç girdilerini, seçili dosyaları ve kullanıcı programlarını gözlemle; neyin değiştiğini kanıtlarıyla incele.
 
-Go + SQLite arka plan servisi, koyu tema ve RGB vurgulu **GTK4/libadwaita masaüstü uygulaması** ve GNOME üst panelinden hızlı erişim. Proje **v4 masaüstü ön sürümü** aşamasındadır.
+Go + SQLite arka plan servisi, sistem temasını izleyen sade bir **GTK4/libadwaita masaüstü uygulaması** ve GNOME üst panelinden hızlı erişim. Proje **v4 masaüstü ön sürümü** aşamasındadır.
 
 **Tarayıcı paneli, WebView ve TCP dinleyicisi yoktur.** Arayüzler kullanıcıya özel Unix socket üzerinden servise bağlanır. Yerel anahtar otomatik okunur; elle giriş gerekmez.
 
@@ -10,12 +10,12 @@ Go + SQLite arka plan servisi, koyu tema ve RGB vurgulu **GTK4/libadwaita masaü
 
 ## Arayüz
 
-![memOShield RGB masaüstü genel bakış](memOShield/docs/images/overview.png)
+![memOShield genel bakış (koyu tema)](memOShield/docs/images/overview.png)
 
 <details>
-<summary>Değişiklik geçmişini göster</summary>
+<summary>Koruma sayfasını göster (açık tema)</summary>
 
-![Yerel değişiklikler ve envanter](memOShield/docs/images/changes.png)
+![Süreli engeller ve güvenilir adresler](memOShield/docs/images/protection.png)
 
 </details>
 
@@ -54,7 +54,7 @@ Yerel olaylar eski/yeni gözlemler ve gerekçeleriyle açıklanır. İlk envante
 
 ## Başlangıç
 
-İlk hedef: CachyOS/Arch ve GNOME 51. Go 1.26+, GJS, GTK **4.10+**, libadwaita ve libsoup 3 gerekir. Hyprland'da yerel pencere uyumluluğu sonraki doğrulama hedefidir; GNOME panel eklentisi Hyprland'da çalışmaz.
+İlk hedef: CachyOS/Arch ve GNOME 51. Go 1.26+, GJS, GTK **4.10+**, libadwaita **1.6+** ve libsoup 3 gerekir. Hyprland'da yerel pencere uyumluluğu sonraki doğrulama hedefidir; GNOME panel eklentisi Hyprland'da çalışmaz.
 
 Arch/CachyOS üzerinde masaüstü bağımlılıkları:
 
@@ -105,7 +105,7 @@ memOShield/
 ├── internal/personal/      Olay motoru, sensörler, SQLite ve yerel API
 ├── internal/firewallctl/   Sınırlı firewall protokolü
 ├── cmd/memoshield-fw/      Yetkili nftables yardımcı süreci
-├── desktop/app/            GTK4/libadwaita uygulaması ve tema
+├── desktop/app/            GTK4/libadwaita uygulaması
 ├── desktop/gnome/          GNOME hızlı erişimi ve ortak yerel istemci
 ├── deploy/                systemd servisleri ve örnek Suricata kuralı
 └── docs/                  Kurulum ve mimari

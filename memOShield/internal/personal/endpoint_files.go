@@ -2,6 +2,7 @@ package personal
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -89,15 +90,30 @@ func fileObservation(path string) (Observation, error) {
 	}
 	return item, nil
 }
-func scanPath(root string) ([]Observation, error) {
-	items := []Observation{}
+
+// scanPath returns the readable objects of a scope and, separately, the paths
+// the current user is not permitted to read. Permission limits are expected for
+// root-only files such as /etc/sudoers and are not scan failures; the caller
+// keeps previous observations for them. Any other error fails the whole scope.
+func scanPath(root string) (items []Observation, denied []string, err error) {
+	items = []Observation{}
 	if _, err := os.Lstat(root); os.IsNotExist(err) {
-		return items, nil
+		return items, nil, nil
 	} else if err != nil {
-		return nil, err
+		if errors.Is(err, fs.ErrPermission) {
+			return items, []string{root}, nil
+		}
+		return nil, nil, err
 	}
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
+			if errors.Is(walkErr, fs.ErrPermission) {
+				denied = append(denied, path)
+				if entry != nil && entry.IsDir() {
+					return fs.SkipDir
+				}
+				return nil
+			}
 			return walkErr
 		}
 		if entry.IsDir() {
@@ -107,13 +123,20 @@ func scanPath(root string) ([]Observation, error) {
 			return fmt.Errorf("scope exceeds 10000 files: %s", root)
 		}
 		item, err := fileObservation(path)
+		if errors.Is(err, fs.ErrPermission) {
+			denied = append(denied, path)
+			return nil
+		}
 		if err != nil {
 			return err
 		}
 		items = append(items, item)
 		return nil
 	})
-	return items, err
+	if err != nil {
+		return nil, nil, err
+	}
+	return items, denied, nil
 }
 func endpointPaths() (startup, files []string) {
 	home, _ := os.UserHomeDir()

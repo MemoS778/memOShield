@@ -54,12 +54,33 @@ func validSensor(sensor string) bool {
 	return false
 }
 
+// inventoryPolicy describes how objects missing from a scan are treated.
+//
+//   - expire == 0, complete: missing objects are removed and reported.
+//   - expire == 0, !complete: missing objects are kept (visibility was partial).
+//   - expire > 0: missing objects are kept silently until they have not been
+//     seen for expire, then dropped without an event. Used for volatile sensors
+//     (ports, programs, connections) where "disappeared" is normal behaviour and
+//     reporting it only produces noise.
+type inventoryPolicy struct {
+	complete bool
+	expire   time.Duration
+}
+
+// inventoryRefresh bounds how stale per-object LastSeen may become when a scan
+// finds no change. Unchanged scans only touch the scope's observed time instead
+// of rewriting the whole reference every interval.
+const inventoryRefresh = 10 * time.Minute
+
 // ApplyInventory commits the reference and its events together. An unsuccessful
 // collector must never call this method: missing visibility is not deletion.
 func (s *Store) ApplyInventory(ctx context.Context, sensor, scope string, items []Observation, now time.Time) (int, error) {
-	return s.applyInventory(ctx, sensor, scope, items, now, true)
+	return s.applyInventoryPolicy(ctx, sensor, scope, items, now, inventoryPolicy{complete: true})
 }
 func (s *Store) applyInventory(ctx context.Context, sensor, scope string, items []Observation, now time.Time, complete bool) (int, error) {
+	return s.applyInventoryPolicy(ctx, sensor, scope, items, now, inventoryPolicy{complete: complete})
+}
+func (s *Store) applyInventoryPolicy(ctx context.Context, sensor, scope string, items []Observation, now time.Time, policy inventoryPolicy) (int, error) {
 	if !validSensor(sensor) || scope == "" || len(items) > 10000 {
 		return 0, fmt.Errorf("invalid inventory scope or size")
 	}
@@ -117,7 +138,14 @@ func (s *Store) applyInventory(ctx context.Context, sensor, scope string, items 
 			changes = append(changes, Change{Scope: scope, Action: "changed", Before: &prev, After: &current})
 		}
 	}
-	if !complete {
+	switch {
+	case policy.expire > 0:
+		for id, item := range old {
+			if _, exists := next[id]; !exists && now.Sub(item.LastSeen) < policy.expire {
+				next[id] = item
+			}
+		}
+	case !policy.complete:
 		for id, item := range old {
 			if _, exists := next[id]; !exists {
 				next[id] = item
@@ -127,13 +155,19 @@ func (s *Store) applyInventory(ctx context.Context, sensor, scope string, items 
 	if len(next) > 10000 {
 		return 0, fmt.Errorf("retained inventory exceeds limit")
 	}
-	if !baseline && complete {
+	if !baseline && policy.complete && policy.expire == 0 {
 		for id, item := range old {
 			if _, exists := next[id]; !exists {
 				prev := item
 				changes = append(changes, Change{Scope: scope, Action: "removed", Before: &prev})
 			}
 		}
+	}
+	if !baseline && len(changes) == 0 && sameObjects(old, next) && now.Sub(lastWrite(old)) < inventoryRefresh {
+		if _, err := tx.ExecContext(ctx, `UPDATE personal_inventory SET observed=? WHERE sensor=? AND scope=?`, now.UnixMilli(), sensor, scope); err != nil {
+			return 0, err
+		}
+		return 0, tx.Commit()
 	}
 	sort.Slice(changes, func(i, j int) bool { return changeObject(changes[i]).ID < changeObject(changes[j]).ID })
 	for _, change := range changes {
@@ -162,6 +196,26 @@ func (s *Store) applyInventory(ctx context.Context, sensor, scope string, items 
 		return 0, err
 	}
 	return len(changes), tx.Commit()
+}
+func sameObjects(a, b map[string]Observation) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id := range a {
+		if _, ok := b[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+func lastWrite(items map[string]Observation) time.Time {
+	var latest time.Time
+	for _, item := range items {
+		if item.LastSeen.After(latest) {
+			latest = item.LastSeen
+		}
+	}
+	return latest
 }
 func changeObject(change Change) *Observation {
 	if change.After != nil {
